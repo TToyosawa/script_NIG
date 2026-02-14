@@ -29,21 +29,23 @@ output_raw_fastqc="${HOME}/fastqc_rawdata/${seq_method}/${IN_DIR_NAME}"
 output_trim="${HOME}/trimdata/${seq_method}/${IN_DIR_NAME}"
 output_trim_fastqc="${HOME}/fastqc_trimdata/${seq_method}/${IN_DIR_NAME}"
 output_bam="${HOME}/bam/${seq_method}/${IN_DIR_NAME}"
+output_map_result="${HOME}/map_result/${seq_method}/${IN_DIR_NAME}"
 output_gvcf="${HOME}/gvcf/${seq_method}/${IN_DIR_NAME}"
 error="${HOME}/error/${IN_DIR_NAME}"
 tmp="${HOME}/tmp"
 
 #出力ディレクトリがない場合に作成
-mkdir -p $samplelist_dir
-mkdir -p $merged_fastq_dir
-mkdir -p $log_dir
-mkdir -p $output_raw_fastqc
-mkdir -p $output_trim
-mkdir -p $output_trim_fastqc
-mkdir -p $output_bam
-mkdir -p $output_gvcf
-mkdir -p $error
-mkdir -p $tmp
+mkdir -p ${samplelist_dir}
+mkdir -p ${merged_fastq_dir}
+mkdir -p ${log_dir}
+mkdir -p ${output_raw_fastqc}
+mkdir -p ${output_trim}
+mkdir -p ${output_trim_fastqc}
+mkdir -p ${output_bam}
+mkdir -p ${output_map_result}
+mkdir -p ${output_gvcf}
+mkdir -p ${error}
+mkdir -p ${tmp}
 
 #######################################
 # インデックス作成（ジョブ投入前に1回だけ実行）
@@ -72,7 +74,7 @@ echo "Starting FASTQ merge process..."
 # 1. 全ファイルから「個体名(SampleID)」のリストを抽出
 #    ファイル名から _Lxxx や _DKDL 等を取り除き、ユニークなIDだけにする
 #    (例: SampleA_L001_1.fq.gz -> SampleA)
-find "$IN_DIR" -name "*_1.fq.gz" | xargs -n 1 basename | \
+find "$IN_DIR" -regextype posix-extended -regex ".*_1\.(fq|fastq)(\.gz)?" | xargs -n 1 basename | \
 while read filename; do
     if [[ "$filename" == *DKDL* ]]; then
         # DKDLを含む場合の個体名抽出
@@ -315,6 +317,13 @@ fi
 #マッピング結果の確認
 #######################################
 
+#samtools statsによるマッピング結果の確認
+singularity exec /usr/local/biotools/s/samtools:1.19--h50ea8bc_0 \\
+samtools stats ${output_bam}/\${sample_name}_sorted.bam > ${output_map_result}/\${sample_name}_map_result_samtools.txt
+
+#qualimapによるマッピング結果の確認
+singularity exec /usr/local/biotools/q/qualimap:2.2.1--1 \\
+qualimap bamqc -bam ${output_bam}/\${sample_name}_sorted.bam -outdir ${output_map_result}
 
 #######################################
 #bamファイル編集
