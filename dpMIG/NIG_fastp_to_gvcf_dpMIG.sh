@@ -257,7 +257,6 @@ fastp-1.1.0 \\
 --unpaired2 "\$out_rev_unpaired" \\
 --html "\$HTML_REPORTS_DIR/\${sample_name}_fastp_report.html" \\
 --json "\$JSON_REPORTS_DIR/\${sample_name}_fastp_report.json" \\
---detect_adapter_for_pe \\
 --allow_gap_overlap_trimming \\
 --adapter_fasta ${adapter_file} \\
 -l 50 \\
@@ -314,18 +313,6 @@ if [ \$? -ne 0 ]; then
 fi
 
 #######################################
-#マッピング結果の確認
-#######################################
-
-#samtools statsによるマッピング結果の確認
-singularity exec /usr/local/biotools/s/samtools:1.19--h50ea8bc_0 \\
-samtools stats ${output_bam}/\${sample_name}_sorted.bam > ${output_map_result}/\${sample_name}_map_result_samtools.txt
-
-#qualimapによるマッピング結果の確認
-singularity exec /usr/local/biotools/q/qualimap:2.2.1--1 \\
-qualimap bamqc -bam ${output_bam}/\${sample_name}_sorted.bam -outdir ${output_map_result}
-
-#######################################
 #bamファイル編集
 #######################################
 
@@ -346,15 +333,15 @@ if [ \$? -ne 0 ]; then
 fi
 
 #######################################
-#重複リードの除去
+#重複リードのマークと除去
 #######################################
 
 #重複リードのマークと除去
 singularity exec /usr/local/biotools/p/picard:3.4.0--hdfd78af_0 picard \\
 MarkDuplicates \\
 -I ${output_bam}/\${sample_name}_sorted_fixmate.bam \\
--O ${output_bam}/\${sample_name}_sorted_fixmate_markdup.bam \\
--M ${output_bam}/\${sample_name}_markdup_metrics.txt \\
+-O ${output_bam}/\${sample_name}_sorted_fixmate_mkdup.bam \\
+-M ${output_bam}/\${sample_name}_mkdup_metrics.txt \\
 --REMOVE_SEQUENCING_DUPLICATES true \\
 --OPTICAL_DUPLICATE_PIXEL_DISTANCE 2500 \\
 --CREATE_INDEX true \\
@@ -364,6 +351,22 @@ MarkDuplicates \\
 if [ \$? -ne 0 ]; then
     echo \${FASTQ_PATH} > ${error}/markdup_\${sample_name}
 fi
+
+#######################################
+#マッピング結果の確認
+#######################################
+
+#samtools statsによるマッピング結果の確認
+singularity exec /usr/local/biotools/s/samtools:1.19--h50ea8bc_0 \\
+samtools stats ${output_bam}/\${sample_name}_sorted.bam > ${output_map_result}/\${sample_name}_map_result_samtools.txt
+
+#qualimapによるマッピング結果の確認
+singularity exec /usr/local/biotools/q/qualimap:2.3--hdfd78af_0 \\
+qualimap bamqc \\
+-bam ${output_bam}/\${sample_name}_sorted.bam \\
+-outdir ${output_map_result} \\
+-outfile \${sample_name}_map_result_qualimap.html \\
+-outformat HTML
 
 #######################################
 #HaplotypeCallerによるSNPコール
@@ -378,6 +381,15 @@ HaplotypeCaller \\
 -O ${output_gvcf}/\${sample_name}.g.vcf.gz \\
 --heterozygosity 0.001 \\
 --indel-heterozygosity 0.001
+
+#######################################
+#multiqcによる結果チェック
+#######################################
+
+singurality exec /usr/local/biotools/m/multiqc:1.31--pyhdfd78af_0 \\
+multiqc -d -o ${output_multiqc} ${output_raw_fastqc} ${output_trim_fastqc} ${output_map_result}
+
+
 
 EOF
 
