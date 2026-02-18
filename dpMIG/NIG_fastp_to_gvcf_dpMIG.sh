@@ -82,12 +82,9 @@ while read filename; do
     if [[ "$filename" == *DKDL* ]]; then
         # DKDLを含む場合の個体名抽出
         echo "$filename" | sed -E 's/_DKDL.*//'
-    elif [[ "$filename" == *_L[0-9]+* ]]; then
-        # レーン名が含まれる場合の個体名抽出
-        echo "$filename" | sed -E 's/_L[0-9]+.*//'
     else
-        # 通常の個体名抽出
-        echo "$filename" | sed -E 's/_1\.fastq\.gz//'
+        # 通常の場合の個体名抽出
+        echo "$filename" | sed -E 's/_L[0-9]+.*//'
     fi
 done | sort | uniq > "${tmp}/unique_samples_${IN_DIR_NAME}.txt"
 
