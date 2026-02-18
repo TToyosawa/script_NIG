@@ -171,14 +171,14 @@ cat << EOF > $analysis_script
 #SBATCH --output ${log_dir}/null_o.log
 #SBATCH --error ${log_dir}/null_e.log
 
-# タスクIDに対応するパスを取得
+# タスクIDに対応する絶対パスを取得
 FASTQ_PATH=\$(sed -n "\${SLURM_ARRAY_TASK_ID}p" "$samplelist")
 
 # ファイル名 (例: SampleA_1.fq.gz)
 sample_file=\$(basename "\${FASTQ_PATH}")
 
 # 個体名の取得
-sample_name=\$(echo "\${sample_file}" | sed 's/_1\.fq\.gz//')
+sample_name=$(echo "\${sample_file}" | sed -E 's/_1\.(fastq|fq)(\.gz)?$//')
 
 #ログファイルの書き換え
 exec > "${log_dir}/\${sample_name}.log" 2>&1
