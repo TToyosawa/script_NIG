@@ -174,8 +174,7 @@ gatk --java-options '-Xmx64g' GenotypeGVCFs \\
 -R ${reference_file} \\
 -V gendb://\${GENDB} \\
 -L \${chr_num} \\
--O \${RAWVCF}/\${chr_num}.vcf.gz \\
---include-non-variant-sites
+-O \${RAWVCF}/\${chr_num}.vcf.gz
 
 #エラーリストの作成
 if [ \$? -ne 0 ]; then
@@ -186,5 +185,58 @@ fi
 
 EOF
 
-sbatch $script
-echo "Submitted job script: $script"
+#######################################
+#変異がない領域も含めてvcfファイルを作成（時間がかかるので別スクリプトとして投げる）
+#######################################
+include_non_variant_sites_script=$(mktemp ${tmp}/include_non_variant_sites_XXXXXX.sh)
+cat << nvar_EOF > ${include_non_variant_sites_script}
+#!/bin/bash
+
+#SBATCH --job-name include_non_variant_sites_$(date +%Y%m%d)
+#SBATCH --partition=epyc
+#SBATCH --mem-per-cpu=64G
+#SBATCH --cpus-per-task=1
+#SBATCH --time 1-00:00:00
+#SBATCH --array=1-${TOTAL_CHRS}
+#SBATCH --output ${log_dir}/null_o.log
+#SBATCH --error ${log_dir}/null_e.log
+
+#タスクIDに対応する染色体番号を取得
+chr_num=\$(sed -n "\${SLURM_ARRAY_TASK_ID}p" "${chrlist}")
+
+#染色体毎のアウトプットディレクトリの作成
+GENDB="${output_genomicsdbimport}/\${chr_num}"
+RAWVCF="${output_rawvcf}/\${chr_num}"
+mkdir -p \${RAWVCF}
+
+#ログファイルの書き換え
+exec > "${log_dir}/include_non_variant_sites\${chr_num}_$(date +%Y%m%d)_${sample_number}.log" 2>&1
+rm ${log_dir}/null*
+
+echo "Processing Chromosome: \${chr_num}"
+
+#GenotypeGVCFsの実行
+singularity exec /usr/local/biotools/g/gatk4:4.6.2.0--py310hdfd78af_0 \\
+gatk --java-options '-Xmx64g' GenotypeGVCFs \\
+-R ${reference_file} \\
+-V gendb://\${GENDB} \\
+-L \${chr_num} \\
+-O \${RAWVCF}/\${chr_num}_include_non_variant_sites.vcf.gz \\
+--include_non_variant_sites true
+
+#エラーリストの作成
+if [ \$? -ne 0 ]; then
+    echo \${chr_num} >> ${error}/genotypegvcfs_nvar_\${chr_num}_$(date +%Y%m%d)
+else
+    echo "Finished successfully: \${chr_num}"
+fi
+
+nvar_EOF
+
+# アレイジョブを投入し、ジョブIDを取得 (--parsableオプション使用)
+job_id=$(sbatch --parsable ${script})
+echo "Submitted joint genotyping Array Job ID: $job_id"
+
+# アレイジョブの終了(afterok:成功した場合のみ)を待って--include_non_variant_sitesを投入
+sbatch --dependency=afterok:$job_id ${include_non_variant_sites_script}
+echo "Submitted include non variant sites Job (Dependent on $job_id)"
