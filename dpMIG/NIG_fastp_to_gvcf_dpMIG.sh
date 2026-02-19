@@ -178,7 +178,7 @@ FASTQ_PATH=\$(sed -n "\${SLURM_ARRAY_TASK_ID}p" "$samplelist")
 sample_file=\$(basename "\${FASTQ_PATH}")
 
 # 個体名の取得
-sample_name=$(echo "\${sample_file}" | sed -E 's/_1\.(fastq|fq)(\.gz)?$//')
+sample_name=\$(echo "\${sample_file}" | sed -E 's/_1\.(fastq|fq)(\.gz)?$//')
 
 #ログファイルの書き換え
 exec > "${log_dir}/\${sample_name}.log" 2>&1
@@ -192,7 +192,7 @@ rm ${log_dir}/null*
 singularity exec /usr/local/biotools/f/fastqc:0.12.1--hdfd78af_0 fastqc \\
 --nogroup -q -t \${SLURM_CPUS_PER_TASK} \\
 -o ${output_raw_fastqc} \\
-\${FASTQ_PATH} \${FASTQ_PATH/_1.fq.gz/_2.fq.gz}
+\${FASTQ_PATH} \${FASTQ_PATH/_1./_2.}
 
 #エラーリストの作成
 if [ \$? -ne 0 ]; then
@@ -227,7 +227,7 @@ mkdir -p "${output_trim}/json_reports"
 
   
 # リバースファイルを指定 (_1.fq.gz -> _2.fq.gz)
-FASTQ_PATH_rev=\$(echo "\${FASTQ_PATH}" | sed 's/_1\.fq\.gz/_2\.fq\.gz/')
+FASTQ_PATH_rev=\$(echo "\${FASTQ_PATH}" | sed 's/_1\./_2\./')
 
 #出力ファイル名の指定
 out_fwd="\$TRIMMED_DIR/\${sample_name}_1_trimmed.fq.gz"
