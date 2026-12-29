@@ -77,110 +77,150 @@ fi
 #######################################
 echo "Starting FASTQ merge process..."
 
-# 1. 全ファイルから「個体名(SampleID)」のリストを抽出
-#    ファイル名から _Lxxx や _DKDL 等を取り除き、ユニークなIDだけにする
-#    拡張子は「fq.gz」,「fastq/gz」,「fq」,「fastq」に対応
-#    (例: SampleA_L001_1.fq.gz -> SampleA)
-find "$IN_DIR" -regextype posix-extended -regex ".*_1\.(fq|fastq)(\.gz)?" | xargs -n 1 basename | \
-while read filename; do
-    if [[ "$filename" == *DKDL* ]]; then
-        # DKDLを含む場合の個体名抽出
-        echo "$filename" | sed -E 's/_DKDL.*//'
-    elif [[ "$filename" == *_L[0-9]+* ]]; then
-        # レーン名が含まれる場合の個体名抽出
-        echo "$filename" | sed -E 's/_L[0-9]+.*//'
+# 入力ディレクトリとマージ先が同じ場合は、元データを上書きする恐れがあるため中止
+if [ "$IN_DIR" -ef "$merged_fastq_dir" ]; then
+    echo "Error: Input directory is the same as the merged FASTQ directory: ${IN_DIR}"
+    exit 1
+fi
+
+# ファイル名から個体名(SampleID)を取り出す関数
+#    _DKDL以降、またはレーン名(_Lxxx)を取り除く
+#    拡張子は「fq.gz」,「fastq.gz」,「fq」,「fastq」に対応
+#    (例: SampleA_L001_1.fq.gz -> SampleA, SampleA_1.fq.gz -> SampleA)
+get_sample_id() {
+    local name
+    name=$(basename "$1" | sed -E 's/_1\.(fq|fastq)(\.gz)?$//')
+    if [[ "$name" == *_DKDL* ]]; then
+        echo "$name" | sed -E 's/_DKDL.*//'
     else
-        # 通常の個体名抽出
-        echo "$filename" | sed -E 's/_1\.fastq\.gz//'
+        echo "$name" | sed -E 's/_L[0-9]+$//'
     fi
-done | sort | uniq > "${tmp}/unique_samples_${IN_DIR_NAME}.txt"
+}
+
+# マージ済みファイルが、元ファイルを正しく結合したものかを確認する関数
+# （合計サイズと先頭部分を比較する）
+# 使い方: is_complete_merge マージ後ファイル 元ファイル...
+is_complete_merge() {
+    local merged=$1
+    shift
+    [ -s "$merged" ] && [ ! -L "$merged" ] || return 1
+    local source_size head_size
+    source_size=$(stat -L -c %s "$@" | awk '{s += $1} END {printf "%.0f", s}')
+    [ "$(stat -c %s "$merged")" = "$source_size" ] || return 1
+    head_size=$(stat -L -c %s "$1")
+    [ "$head_size" -gt 1048576 ] && head_size=1048576
+    cmp -s -n "$head_size" "$merged" "$1"
+}
+
+# マージまたはリンクを行う関数
+# 使い方: prepare_fastq 出力ファイル 元ファイル...
+prepare_fastq() {
+    local out=$1
+    shift
+    # 元ファイルが1つで、正しくリンクされている場合はスキップ
+    if [ $# -eq 1 ] && [ "$out" -ef "$1" ]; then
+        echo "  [Skip] Already linked: $out"
+        return 0
+    fi
+    # 正しくマージされたファイルがある場合はスキップ
+    if is_complete_merge "$out" "$@"; then
+        echo "  [Skip] Already merged: $out"
+        return 0
+    fi
+    # 元ファイルと内容が合わない実ファイルは、上書きせずにエラーとする
+    if [ -s "$out" ] && [ ! -L "$out" ]; then
+        echo "  [Error] Existing file does not match its source files. Check it, delete it and run again: $out"
+        return 1
+    fi
+    # 古いリンクは外す（リンク先の元データへの書き込みを防ぐ）
+    if [ -L "$out" ]; then
+        rm -f -- "$out"
+    fi
+    if [ $# -eq 1 ]; then
+        echo "  [Link] $out"
+        ln -s "$1" "$out"
+    else
+        echo "  [Merge] $# files -> $out"
+        cat "$@" > "$out"
+    fi
+}
+
+# 1. 全R1ファイルの「個体名<タブ>パス」の対応表を作成
+fastq_table="${tmp}/unique_samples_${IN_DIR_NAME}.txt"
+find "$(realpath "$IN_DIR")" -regextype posix-extended -regex ".*_1\.(fq|fastq)(\.gz)?" | sort | \
+while IFS= read -r path; do
+    printf '%s\t%s\n' "$(get_sample_id "$path")" "$path"
+done > "$fastq_table"
 
 # ジョブ内で削除してよいマージ済みFASTQのリスト
 # （IN_DIR内の複数ファイルから再作成できるものだけを記録する）
 removable_fastq_list=$(mktemp "${tmp}/removable_fastq_${IN_DIR_NAME}_XXXXXX.txt")
 
-# マージ後のファイルサイズが、元ファイルの合計サイズと一致するかを確認する関数
-# 使い方: is_complete_merge マージ後ファイル 元ファイル...
-is_complete_merge() {
-    local merged=$1
-    shift
-    [ -f "$merged" ] && [ ! -L "$merged" ] || return 1
-    local source_size
-    source_size=$(stat -L -c %s "$@" | awk '{s += $1} END {printf "%.0f", s}')
-    [ "$(stat -c %s "$merged")" = "$source_size" ]
-}
+# 解析するサンプルのリスト（今回の入力に含まれる個体だけを記録する）
+samplelist=${samplelist_dir}/sample_list_${IN_DIR_NAME}.txt
+: > "$samplelist"
 
 # 2. 個体名ごとにファイルをマージまたはリンク
-while read sample_id; do
+merge_errors=0
+while IFS= read -r sample_id; do
 
-    # ファイル検索
-    files_r1=$(find "$IN_DIR" -regextype posix-extended -regex ".*${sample_id}_.*1\.(fq|fastq)(\.gz)?" | sort)
-    
-    # 拡張子の抽出（リストの1行目だけを使って抽出するように変更）
-    first_file=$(echo "$files_r1" | head -n 1)
-    extention="${first_file#*.}"
+    # 個体名が完全に一致するファイルだけを取得
+    mapfile -t files_r1 < <(awk -F '\t' -v id="$sample_id" '($1 "") == (id "") {print $2}' "$fastq_table")
+
+    # 拡張子の抽出
+    extention=$(echo "${files_r1[0]}" | sed -E 's/.*_1\.((fq|fastq)(\.gz)?)$/\1/')
+
+    # R2のファイル名を作成し、存在と拡張子を確認
+    files_r2=()
+    sample_ok=true
+    for r1 in "${files_r1[@]}"; do
+        r2=$(echo "$r1" | sed -E 's/_1\.((fq|fastq)(\.gz)?)$/_2.\1/')
+        files_r2+=("$r2")
+        if [ ! -s "$r2" ]; then
+            echo "  [Error] R2 file not found or empty: $r2"
+            sample_ok=false
+        fi
+        if [[ "$r1" != *_1."$extention" ]]; then
+            echo "  [Error] Different file extensions in one sample ($sample_id): $r1"
+            sample_ok=false
+        fi
+    done
 
     # 出力先パス
     merged_r1="${merged_fastq_dir}/${sample_id}_1.${extention}"
     merged_r2="${merged_fastq_dir}/${sample_id}_2.${extention}"
 
-    # ファイル数をカウント
-    count=$(echo "$files_r1" | wc -l)
-
-    if [ -s "$merged_r1" ] && [ -s "$merged_r2" ]; then
-        # 既に存在する場合はスキップ
-        echo "  [Skip] Already processed: $sample_id"
-
-    elif [ "$count" -eq 1 ]; then
-        # ファイルが1つならシンボリックリンクを作成
-        echo "  [Link] Linking single file for $sample_id ..."
-        
-        # R1のリンク
-        src_r1=$(echo "$files_r1") # 改行を含まないようにする
-        ln -s "$src_r1" "$merged_r1"
-        
-        # R2のリンク
-        src_r2="${src_r1/_1.fq.gz/_2.fq.gz}"
-        ln -s "$src_r2" "$merged_r2"
-        
-    elif [ "$count" -gt 1 ]; then
-        # ファイルが複数あるなら cat で結合
-        echo "  [Merge] Merging $count files for $sample_id ..."
-        
-        # R1のマージ
-        cat $files_r1 > "$merged_r1"
-        
-        # R2のマージ
-        files_r2=$(echo "$files_r1" | sed 's/_1\.fq\.gz/_2\.fq\.gz/')
-        cat $files_r2 > "$merged_r2"
-    else
-        echo "Warning: No files found for ID: $sample_id"
+    if [ "$sample_ok" != true ] \
+    || ! prepare_fastq "$merged_r1" "${files_r1[@]}" \
+    || ! prepare_fastq "$merged_r2" "${files_r2[@]}"; then
+        merge_errors=$((merge_errors + 1))
+        continue
     fi
+    echo "$merged_r1" >> "$samplelist"
 
     # 複数ファイルから正しくマージされたものだけを、削除してよいファイルとして記録
-    if [ "$count" -gt 1 ]; then
-        files_r2=$(echo "$files_r1" | sed 's/_1\.fq\.gz/_2\.fq\.gz/')
-        if is_complete_merge "$merged_r1" $files_r1 && is_complete_merge "$merged_r2" $files_r2; then
-            echo "$merged_r1" >> "$removable_fastq_list"
-        else
-            echo "  [Warning] Merged FASTQ does not match its source files (will not be deleted): $sample_id"
-        fi
+    if [ "${#files_r1[@]}" -gt 1 ] \
+    && is_complete_merge "$merged_r1" "${files_r1[@]}" \
+    && is_complete_merge "$merged_r2" "${files_r2[@]}"; then
+        echo "$merged_r1" >> "$removable_fastq_list"
     fi
 
-done < "${tmp}/unique_samples_${IN_DIR_NAME}.txt"
+done < <(cut -f 1 "$fastq_table" | sort -u)
+
+# 問題のある個体がある場合は、ジョブを投入せずに終了
+if [ "$merge_errors" -gt 0 ]; then
+    echo "Error: ${merge_errors} sample(s) could not be prepared. No jobs were submitted."
+    exit 1
+fi
 
 echo "Merge process completed."
 
 #######################################
-#サンプルリストの作成
+#サンプル数の確認
 #######################################
-samplelist=${samplelist_dir}/sample_list_${IN_DIR_NAME}.txt
-find -L "${merged_fastq_dir}" -regextype posix-extended -regex ".*_1\.(fq|fastq)(\.gz)?" > $samplelist
-
-#チェック処理
 TOTAL_FILES=$(wc -l < "$samplelist")
 if [ "$TOTAL_FILES" -eq 0 ]; then
-    echo "Error: No *_1.fq.gz files found in ${merged_fastq_dir}"
+    echo "Error: No *_1.(fq|fastq)(.gz) files found in ${IN_DIR}"
     exit 1
 fi
 echo "Total samples to process: $TOTAL_FILES"
@@ -209,6 +249,9 @@ sample_file=\$(basename "\${FASTQ_PATH}")
 
 # 個体名の取得
 sample_name=\$(echo "\${sample_file}" | sed -E 's/_1\.(fastq|fq)(\.gz)?$//')
+
+# リバースファイルを指定 (末尾の _1.fq.gz -> _2.fq.gz)
+FASTQ_PATH_rev=\$(echo "\${FASTQ_PATH}" | sed -E 's/_1\.((fastq|fq)(\.gz)?)\$/_2.\1/')
 
 #ログファイルの書き換え
 exec > "${log_dir}/\${sample_name}.log" 2>&1
@@ -246,7 +289,7 @@ remove_files() {
 singularity exec /usr/local/biotools/f/fastqc:0.12.1--hdfd78af_0 fastqc \\
 --nogroup -q -t \${SLURM_CPUS_PER_TASK} \\
 -o ${output_raw_fastqc} \\
-\${FASTQ_PATH} \${FASTQ_PATH/_1./_2.}
+"\${FASTQ_PATH}" "\${FASTQ_PATH_rev}"
 
 #エラーリストの作成
 raw_fastqc_status=\$?
@@ -278,9 +321,6 @@ mkdir -p "${output_trim}/html_reports"
 mkdir -p "${output_trim}/json_reports"
 
   
-# リバースファイルを指定 (_1.fq.gz -> _2.fq.gz)
-FASTQ_PATH_rev=\$(echo "\${FASTQ_PATH}" | sed 's/_1\./_2\./')
-
 #出力ファイル名の指定
 out_fwd="\$TRIMMED_DIR/\${sample_name}_1_trimmed.fq.gz"
 out_rev="\$TRIMMED_DIR/\${sample_name}_2_trimmed.fq.gz"
