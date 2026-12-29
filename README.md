@@ -21,5 +21,20 @@
 * jointgenotypingは**gvcfファイル**が入っているディレクトリの絶対パスを引数に指定
 * hardfilteringは**染色体毎のvcfファイル**が入っているディレクトリの絶対パスを引数に指定
 
+## 中間ファイルの削除（WGSのfastq~gvcfのみ）
+各ステップの成功を確認した後、不要になった中間ファイルを個体ごとに削除する
+
+| 削除するファイル | 削除のタイミング |
+| --- | --- |
+| unpaired fastq | fastpの成功後 |
+| 複数ファイルをマージしたfastq | fastpの成功後 |
+| トリミング後fastq | マッピングの成功後 |
+| `*_sorted.bam` | FixMateInformationの成功後 |
+| `*_sorted_fixmate.bam` | MarkDuplicatesの成功後 |
+| `*_sorted_fixmate_mkdup.bam` | 標準では残す。`keep_final_bam="false"`にするとgvcfの作成後に削除 |
+
+* 引数で指定したディレクトリの元fastqは削除しない
+* 途中のステップが失敗した個体は、そのステップの入力を残して処理を終了する（`~/error/WGS/`に記録）
+
 ## スクリプトの解説
 後日追記予定

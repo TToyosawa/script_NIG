@@ -18,6 +18,10 @@ seq_method="WGS"
 adapter_file=""
 reference_file="${HOME}/reference/Lmacu_1.1_genome_nscaffold.fna"
 
+#最終BAM（*_sorted_fixmate_mkdup.bam）を残すかどうか
+#true=残す, false=gvcfの作成が成功した後に削除する
+keep_final_bam="true"
+
 #######################################
 #出力ディレクトリの指定
 #######################################
@@ -91,6 +95,21 @@ while read filename; do
     fi
 done | sort | uniq > "${tmp}/unique_samples_${IN_DIR_NAME}.txt"
 
+# ジョブ内で削除してよいマージ済みFASTQのリスト
+# （IN_DIR内の複数ファイルから再作成できるものだけを記録する）
+removable_fastq_list=$(mktemp "${tmp}/removable_fastq_${IN_DIR_NAME}_XXXXXX.txt")
+
+# マージ後のファイルサイズが、元ファイルの合計サイズと一致するかを確認する関数
+# 使い方: is_complete_merge マージ後ファイル 元ファイル...
+is_complete_merge() {
+    local merged=$1
+    shift
+    [ -f "$merged" ] && [ ! -L "$merged" ] || return 1
+    local source_size
+    source_size=$(stat -L -c %s "$@" | awk '{s += $1} END {printf "%.0f", s}')
+    [ "$(stat -c %s "$merged")" = "$source_size" ]
+}
+
 # 2. 個体名ごとにファイルをマージまたはリンク
 while read sample_id; do
 
@@ -105,16 +124,14 @@ while read sample_id; do
     merged_r1="${merged_fastq_dir}/${sample_id}_1.${extention}"
     merged_r2="${merged_fastq_dir}/${sample_id}_2.${extention}"
 
-    # 既に存在する場合はスキップ
-    if [ -s "$merged_r1" ] && [ -s "$merged_r2" ]; then
-        echo "  [Skip] Already processed: $sample_id"
-        continue
-    fi
-
     # ファイル数をカウント
     count=$(echo "$files_r1" | wc -l)
 
-    if [ "$count" -eq 1 ]; then
+    if [ -s "$merged_r1" ] && [ -s "$merged_r2" ]; then
+        # 既に存在する場合はスキップ
+        echo "  [Skip] Already processed: $sample_id"
+
+    elif [ "$count" -eq 1 ]; then
         # ファイルが1つならシンボリックリンクを作成
         echo "  [Link] Linking single file for $sample_id ..."
         
@@ -138,6 +155,16 @@ while read sample_id; do
         cat $files_r2 > "$merged_r2"
     else
         echo "Warning: No files found for ID: $sample_id"
+    fi
+
+    # 複数ファイルから正しくマージされたものだけを、削除してよいファイルとして記録
+    if [ "$count" -gt 1 ]; then
+        files_r2=$(echo "$files_r1" | sed 's/_1\.fq\.gz/_2\.fq\.gz/')
+        if is_complete_merge "$merged_r1" $files_r1 && is_complete_merge "$merged_r2" $files_r2; then
+            echo "$merged_r1" >> "$removable_fastq_list"
+        else
+            echo "  [Warning] Merged FASTQ does not match its source files (will not be deleted): $sample_id"
+        fi
     fi
 
 done < "${tmp}/unique_samples_${IN_DIR_NAME}.txt"
@@ -187,6 +214,30 @@ sample_name=\$(echo "\${sample_file}" | sed -E 's/_1\.(fastq|fq)(\.gz)?$//')
 exec > "${log_dir}/\${sample_name}.log" 2>&1
 rm ${log_dir}/null*
 
+#パイプの途中（bwa-mem2など）の失敗も検出する
+set -o pipefail
+
+#######################################
+#中間ファイル削除用の関数
+#######################################
+#各ステップの成功を確認した後にだけ、その入力ファイルを削除する
+#失敗した場合は入力ファイルを残し、その個体の処理を終了する
+
+#bamファイルが途中で切れていないかを確認
+check_bam() {
+    [ -s "\$1" ] && singularity exec /usr/local/biotools/s/samtools:1.22.1--h96c455f_0 samtools quickcheck -v "\$1"
+}
+
+#中間ファイルの削除
+remove_files() {
+    local f
+    for f in "\$@"; do
+        if [ -f "\$f" ]; then
+            rm -f -- "\$f" && echo "[Delete] \$f"
+        fi
+    done
+}
+
 #######################################
 #fastqc
 #######################################
@@ -198,7 +249,8 @@ singularity exec /usr/local/biotools/f/fastqc:0.12.1--hdfd78af_0 fastqc \\
 \${FASTQ_PATH} \${FASTQ_PATH/_1./_2.}
 
 #エラーリストの作成
-if [ \$? -ne 0 ]; then
+raw_fastqc_status=\$?
+if [ \$raw_fastqc_status -ne 0 ]; then
     echo \${FASTQ_PATH} > ${error}/fastqc_\${sample_name}
 fi
 
@@ -257,6 +309,16 @@ fastp-1.1.0 \\
 #エラーリスト作成
 if [ \$? -ne 0 ]; then
     echo \${sample_name} > ${error}/trim_\${sample_name}
+    exit 1
+fi
+
+#unpaired fastqは以降の処理で使わないため削除
+remove_files "\$out_fwd_unpaired" "\$out_rev_unpaired"
+
+#マージ済みfastqの削除（元データへのリンクや、元データから再作成できないものは削除しない）
+if [ \$raw_fastqc_status -eq 0 ] && grep -Fxq -- "\${FASTQ_PATH}" "${removable_fastq_list}" \
+&& [ ! -L "\${FASTQ_PATH}" ] && [ ! -L "\${FASTQ_PATH_rev}" ]; then
+    remove_files "\${FASTQ_PATH}" "\${FASTQ_PATH_rev}"
 fi
 
 #######################################
@@ -270,7 +332,8 @@ singularity exec /usr/local/biotools/f/fastqc:0.12.1--hdfd78af_0 fastqc \\
 \${out_fwd} \${out_rev}
 
 #エラーリストの作成
-if [ \$? -ne 0 ]; then
+trim_fastqc_status=\$?
+if [ \$trim_fastqc_status -ne 0 ]; then
     echo \${sample_name} > ${error}/trim_fastqc_\${sample_name}
 fi
 
@@ -290,14 +353,26 @@ ${reference_file} \\
 sort -@ \${SLURM_CPUS_PER_TASK} \\
 > ${output_bam}/\${sample_name}_sorted.bam
 
+#エラーリスト作成
+if [ \$? -ne 0 ]; then
+    echo \${FASTQ_PATH} > ${error}/bwa_\${sample_name}
+    exit 1
+fi
+
 #ソート後bamファイルのインデックス作成
 singularity exec /usr/local/biotools/s/samtools:1.22.1--h96c455f_0 samtools index \\
 ${output_bam}/\${sample_name}_sorted.bam \\
 -@ \${SLURM_CPUS_PER_TASK}
 
 #エラーリスト作成
-if [ \$? -ne 0 ]; then
+if [ \$? -ne 0 ] || ! check_bam ${output_bam}/\${sample_name}_sorted.bam; then
     echo \${FASTQ_PATH} > ${error}/bwa_\${sample_name}
+    exit 1
+fi
+
+#トリミング後fastqの削除（fastqcが失敗した場合は再実行できるように残す）
+if [ \$trim_fastqc_status -eq 0 ]; then
+    remove_files "\$out_fwd" "\$out_rev"
 fi
 
 #######################################
@@ -315,9 +390,13 @@ FixMateInformation \\
 --VALIDATION_STRINGENCY LENIENT
 
 #エラーリスト作成
-if [ \$? -ne 0 ]; then
+if [ \$? -ne 0 ] || ! check_bam ${output_bam}/\${sample_name}_sorted_fixmate.bam; then
     echo \${FASTQ_PATH} > ${error}/fixmate_\${sample_name}
+    exit 1
 fi
+
+#ソート後bamファイルの削除
+remove_files ${output_bam}/\${sample_name}_sorted.bam ${output_bam}/\${sample_name}_sorted.bam.bai
 
 #######################################
 #重複リードの除去
@@ -335,9 +414,13 @@ MarkDuplicates \\
 --VALIDATION_STRINGENCY LENIENT
 
 #エラーリスト作成
-if [ \$? -ne 0 ]; then
+if [ \$? -ne 0 ] || ! check_bam ${output_bam}/\${sample_name}_sorted_fixmate_mkdup.bam; then
     echo \${FASTQ_PATH} > ${error}/mkdup_\${sample_name}
+    exit 1
 fi
+
+#FixMateInformation後bamファイルの削除
+remove_files ${output_bam}/\${sample_name}_sorted_fixmate.bam ${output_bam}/\${sample_name}_sorted_fixmate.bai
 
 #######################################
 #マッピング結果の確認
@@ -368,6 +451,19 @@ HaplotypeCaller \\
 --heterozygosity 0.001 \\
 --indel-heterozygosity 0.001 \\
 --disable-read-filter NotDuplicateReadFilter
+
+#エラーリスト作成
+if [ \$? -ne 0 ] || [ ! -s ${output_gvcf}/\${sample_name}.g.vcf.gz ] || [ ! -s ${output_gvcf}/\${sample_name}.g.vcf.gz.tbi ]; then
+    echo \${FASTQ_PATH} > ${error}/haplotypecaller_\${sample_name}
+    exit 1
+fi
+
+#最終bamファイルの削除（keep_final_bam="false"の場合のみ）
+if [ "${keep_final_bam}" = "false" ]; then
+    remove_files ${output_bam}/\${sample_name}_sorted_fixmate_mkdup.bam ${output_bam}/\${sample_name}_sorted_fixmate_mkdup.bai
+fi
+
+echo "Finished successfully: \${sample_name}"
 
 EOF
 
@@ -433,4 +529,7 @@ echo "Submitted MultiQC Job (Dependent on $job_id)"
 #アダプターfastaファイルを指定していない
 #Markduplicates
 #重複リードは除去するようにしている
+#中間ファイル
+#各ステップの成功を確認した後，不要になった中間ファイルを削除している
+#途中のステップが失敗した場合は，その個体の処理を終了する
 
