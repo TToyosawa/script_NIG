@@ -90,6 +90,14 @@ derive_sample_name() {
 }
 
 
+# 処理の失敗を記録し、その個体の処理を終了する（不完全な結果のまま次の処理に進むのを防ぐ）
+#   第1引数: エラーリストの名前 / 第2引数: 記録する内容
+fail_sample() {
+    echo "$2" >> "${error_dir}/$1_${sample_name}"
+    echo "Error: $1 failed for ${sample_name} ($2)." >&2
+    exit 1
+}
+
 #######################################
 # 1. オプションの設定
 #######################################
@@ -335,6 +343,7 @@ case "$MODE" in
 
         LANE_BAMS=() # マージ用配列，1個体が複数レーンに分かれている場合，レーン毎にBAMファイルを作成する
         lane_index=1 # レーン番号がファイル名に無い場合に使う連番
+        declare -A lane_count=() # 同じレーン番号が何回出てきたかを数える（出力ファイルの上書き防止）
 
         # ファイルごとのループ処理（複数レーンに分かれてシーケンスされている場合に対応）
         # 複数レーンに分かれている場合，R1_FILESには複数のファイルが入っている
@@ -369,6 +378,15 @@ case "$MODE" in
             # レーン番号の番号を次に進める（複数レーン分のファイルがある場合に有効）
             lane_index=$((lane_index + 1))
 
+            # 同じ個体に同じレーン番号のファイルが複数ある場合（別のフローセルなど）は、
+            # 2つ目以降に連番を付けて区別する（例: L1, L1_2, L1_3）
+            if [[ -n "$lane_id" ]]; then
+                lane_count[$lane_id]=$(( ${lane_count[$lane_id]:-0} + 1 ))
+                if [[ ${lane_count[$lane_id]} -gt 1 ]]; then
+                    lane_id="${lane_id}_${lane_count[$lane_id]}"
+                fi
+            fi
+
             # レーン番号の有無に応じて、ファイル名プレフィックス(unit)と RG ID を決める
             if [[ -n "$lane_id" ]]; then
                 unit="${sample_name}_${lane_id}"
@@ -395,12 +413,12 @@ case "$MODE" in
 
                 #処理の順番が不明なので明示的に事前処理をはさむ
                 run_fastp -i "${FASTQ_PATH}" -I "${FASTQ_PATH_rev}" -o "${output_trim}/f17/${unit}_f17_1.fq.gz" -O "${output_trim}/f17/${unit}_f17_2.fq.gz" \
-                --html /dev/null --json /dev/null -Q -A -G -f 17 -w "${THREADS}" || echo "${unit}" >> "${error_dir}/pretrim_${sample_name}"
+                --html /dev/null --json /dev/null -Q -A -G -f 17 -w "${THREADS}" || fail_sample pretrim "${unit}"
 
                 run_fastp -i "${output_trim}/f17/${unit}_f17_1.fq.gz" -I "${output_trim}/f17/${unit}_f17_2.fq.gz" -o "${out_fwd}" -O "${out_rev}" \
                 --unpaired1 "${output_trim}/unpaired/${unit}_1_unpaired.fq.gz" --unpaired2 "${output_trim}/unpaired/${unit}_2_unpaired.fq.gz" \
                 --html "${output_trim}/html_reports/${unit}_fastp_report.html" --json "${output_trim}/json_reports/${unit}_fastp_report.json" \
-                --allow_gap_overlap_trimming --adapter_fasta "${ADAPTER_FILE}" -l 50 -g -3 --cut_tail_mean_quality 30 -c -w "${THREADS}" || echo "${unit}" >> "${error_dir}/trim_${sample_name}"
+                --allow_gap_overlap_trimming --adapter_fasta "${ADAPTER_FILE}" -l 50 -g -3 --cut_tail_mean_quality 30 -c -w "${THREADS}" || fail_sample trim "${unit}"
             fi
 
             # [3] FastQC (Trimmed)
@@ -423,9 +441,9 @@ case "$MODE" in
                 run_bwa mem \
                     -t "${THREADS}" -M -R "@RG\tID:${rg_id}\tLB:dpMIG\tPL:ILLUMINA\tPU:${rg_id}\tSM:${sample_name}" \
                     "${REF_FILE}" "${out_fwd}" "${out_rev}" | \
-                run_samtools sort -@ "${THREADS}" > "${lane_bam}"
+                run_samtools sort -@ "${THREADS}" > "${lane_bam}" || fail_sample bwa "${FASTQ_PATH}"
 
-                run_samtools index -@ "${THREADS}" "${lane_bam}" || echo "${FASTQ_PATH}" >> "${error_dir}/bwa_${sample_name}"
+                run_samtools index -@ "${THREADS}" "${lane_bam}" || fail_sample bwa "${FASTQ_PATH}"
 
                 LANE_BAMS+=("${lane_bam}")
             fi
@@ -439,7 +457,7 @@ case "$MODE" in
             # 処理対象となったレーンが1つも無い場合は以降をスキップ（空マージ/空入力を防ぐ）
             if [[ ${#LANE_BAMS[@]} -eq 0 ]]; then
                 echo "Error: No lane BAM files were produced for ${sample_name}. Skipping merge/markdup." >&2
-                echo "${sample_name}" >> "${error_dir}/bwa_${sample_name}"
+                fail_sample bwa "${sample_name}"
             else
                 # --- ここから Sample 単位の処理 ---
                 merged_sorted_bam="${output_bam}/${sample_name}_merged_sorted.bam"
@@ -459,8 +477,8 @@ case "$MODE" in
                 # BAMファイルの結合 (Samtools merge)
                 if [ ${#LANE_BAMS[@]} -gt 1 ]; then
                     echo "Merging ${#LANE_BAMS[@]} BAM files for ${sample_name}..."
-                    run_samtools merge -f -@ "${THREADS}" -o "${merged_sorted_bam}" "${LANE_BAMS[@]}"
-                    run_samtools index -@ "${THREADS}" "${merged_sorted_bam}"
+                    run_samtools merge -f -@ "${THREADS}" -o "${merged_sorted_bam}" "${LANE_BAMS[@]}" || fail_sample merge "${sample_name}"
+                    run_samtools index -@ "${THREADS}" "${merged_sorted_bam}" || fail_sample merge "${sample_name}"
                 else
                     echo "Only 1 lane found for ${sample_name}. Skipping merge process."
                 fi
@@ -471,7 +489,7 @@ case "$MODE" in
                     -I "${picard_input}" -O "${picard_output}" -M "${output_map_result}/${sample_name}_mkdup_metrics.txt" \
                     --REMOVE_SEQUENCING_DUPLICATES true --OPTICAL_DUPLICATE_PIXEL_DISTANCE 2500 \
                     --CREATE_INDEX true --VALIDATION_STRINGENCY LENIENT \
-                    || echo "${sample_name}" > "${error_dir}/mkdup_${sample_name}"
+                    || fail_sample mkdup "${sample_name}"
 
                 # マッピング結果のQC (Samtools stats と Qualimap)
                 run_samtools stats -@ "${THREADS}" "${picard_output}" > "${output_map_result}/${sample_name}_map_result_samtools.txt"
@@ -494,13 +512,13 @@ case "$MODE" in
 
             if [[ ! -f "$gatk_input" ]]; then
                 echo "Error: mkdup BAM not found for ${sample_name} (looked for ${gatk_input}). Please run the 'bwa' step first." >&2
-                echo "${sample_name}" >> "${error_dir}/gatk_${sample_name}"
+                fail_sample gatk "${sample_name}"
             else
                 echo "Running GATK HaplotypeCaller..."
                 run_gatk HaplotypeCaller \
                     -I "${gatk_input}" -ERC GVCF -R "${REF_FILE}" -O "${output_gvcf}/${sample_name}.g.vcf.gz" \
                     --heterozygosity 0.001 --indel-heterozygosity 0.001 --disable-read-filter NotDuplicateReadFilter \
-                    || echo "${sample_name}" > "${error_dir}/gatk_${sample_name}"
+                    || fail_sample gatk "${sample_name}"
             fi
         fi
 

@@ -300,13 +300,13 @@ case "$MODE" in
                 exit 1
             fi
         fi
-        if [[ "$STEP" == "qualimap" || "$STEP" == "picard" ]]; then
+        if [[ "$STEP" == "picard" ]]; then
             if ! find "$output_bam" -type f -name "*_sorted.bam" -print -quit 2>/dev/null | grep -q .; then
                 echo "Error: No sorted BAM files found in ${output_bam}. Please run the 'bwa' step first." >&2
                 exit 1
             fi
         fi
-        if [[ "$STEP" == "gatk" ]]; then
+        if [[ "$STEP" == "qualimap" || "$STEP" == "gatk" ]]; then
             if ! find "$output_bam" -type f -name "*mkdup.bam" -print -quit 2>/dev/null | grep -q .; then
                 echo "Error: No duplicate marked BAM files found in ${output_bam}. Please run the 'picard' step first." >&2
                 exit 1
@@ -381,6 +381,7 @@ case "$MODE" in
 
         LANE_BAMS=() # マージ用配列
         lane_index=1 # レーン表記が無い場合に代わりに使う連番カウンタ
+        declare -A lane_count=() # 同じレーン番号が何回出てきたかを数える（出力ファイルの上書き防止）
 
         # レーン（ファイル）ごとのループ処理
         for FASTQ_PATH in "${R1_FILES[@]}"; do
@@ -405,6 +406,15 @@ case "$MODE" in
                 lane_id=$(printf 'L%03d' "$lane_index")
             fi
             lane_index=$((lane_index + 1))
+
+            # 同じ個体に同じレーン番号のファイルが複数ある場合（別のフローセルなど）は、
+            # 2つ目以降に連番を付けて区別する（例: L1, L1_2, L1_3）
+            if [[ -n "$lane_id" ]]; then
+                lane_count[$lane_id]=$(( ${lane_count[$lane_id]:-0} + 1 ))
+                if [[ ${lane_count[$lane_id]} -gt 1 ]]; then
+                    lane_id="${lane_id}_${lane_count[$lane_id]}"
+                fi
+            fi
 
             # レーン番号の有無に応じて、ファイル名プレフィックス(unit)と RG ID を決める
             if [[ -n "$lane_id" ]]; then
@@ -515,24 +525,37 @@ case "$MODE" in
 
                 # 重複除去前の BAM を削除
                 remove_intermediate "${picard_input}" "${picard_input}.bai"
-
-                run_samtools stats -@ "${THREADS}" "${picard_output}" > "${output_map_result}/${sample_name}_map_result_samtools.txt" \
-                    || { map_qc_ok="false"; echo "${sample_name}" >> "${error}/map_qc_${sample_name}"; }
-                run_qualimap bamqc -bam "${picard_output}" -nt "${THREADS}" -outdir "${output_map_result}/${sample_name}_qualimap" \
-                    || { map_qc_ok="false"; echo "${sample_name}" >> "${error}/map_qc_${sample_name}"; }
             fi
+        fi
+
+        # 以降で使う mkdup BAM を決める
+        #   今回作成した場合はそのファイルを、作成していない場合は実在するファイルを使う
+        if [[ "$STEP" == "all" || "$STEP" == "picard" ]]; then
+            final_bam="${picard_output}"
+        elif [ -f "${output_bam}/${sample_name}_merged_sorted_mkdup.bam" ]; then
+            final_bam="${output_bam}/${sample_name}_merged_sorted_mkdup.bam"
+        else
+            final_bam="${output_bam}/${sample_name}_sorted_mkdup.bam"
+        fi
+
+        # [5.5] マッピング結果の QC (Samtools stats と Qualimap)
+        if [[ "$STEP" == "all" || "$STEP" == "picard" || "$STEP" == "qualimap" ]]; then
+            mkdir -p "${output_map_result}"
+            if [[ ! -f "$final_bam" ]]; then
+                echo "Error: mkdup BAM not found for ${sample_name} (looked for ${final_bam}). Please run the 'picard' step first." >&2
+                fail_sample map_qc "${sample_name}"
+            fi
+            run_samtools stats -@ "${THREADS}" "${final_bam}" > "${output_map_result}/${sample_name}_map_result_samtools.txt" \
+                || { map_qc_ok="false"; echo "${sample_name}" >> "${error}/map_qc_${sample_name}"; }
+            run_qualimap bamqc -bam "${final_bam}" -nt "${THREADS}" -outdir "${output_map_result}/${sample_name}_qualimap" \
+                || { map_qc_ok="false"; echo "${sample_name}" >> "${error}/map_qc_${sample_name}"; }
         fi
 
         # [6] GATK HaplotypeCaller
         if [[ "$STEP" == "all" || "$STEP" == "gatk" ]]; then
             mkdir -p "${output_gvcf}"
 
-            # 実在する mkdup BAM を入力として選ぶ（レーン数の再計算に依存せず頑健に解決）
-            if [ -f "${output_bam}/${sample_name}_merged_sorted_mkdup.bam" ]; then
-                gatk_input="${output_bam}/${sample_name}_merged_sorted_mkdup.bam"
-            else
-                gatk_input="${output_bam}/${sample_name}_sorted_mkdup.bam"
-            fi
+            gatk_input="${final_bam}"
 
             if [[ ! -f "$gatk_input" ]]; then
                 echo "Error: mkdup BAM not found for ${sample_name} (looked for ${gatk_input}). Please run the 'picard' step first." >&2
@@ -566,27 +589,27 @@ case "$MODE" in
         echo "=== [Task] Starting MultiQC ==="
 
         # [1] FastQC (Raw)
-        if [[ "$STEP" == "all" || "$STEP" == "fastqc_raw" ]]; then
+        if [[ "$STEP" == "all" || "$STEP" == "multiqc" ]]; then
             run_multiqc_safe fastqc "${output_raw_fastqc}" "${output_multiqc}/multiqc_fastqc_raw_${IN_DIR_NAME}"
         fi
 
         # [2] FastQC (Trimmed)
-        if [[ "$STEP" == "all" || "$STEP" == "fastqc_trim" ]]; then
+        if [[ "$STEP" == "all" || "$STEP" == "multiqc" ]]; then
             run_multiqc_safe fastqc "${output_trim_fastqc}" "${output_multiqc}/multiqc_fastqc_trim_${IN_DIR_NAME}"
         fi
 
         # [3] Qualimap のみ抽出
-        if [[ "$STEP" == "all" || "$STEP" == "bwa" ]]; then
+        if [[ "$STEP" == "all" || "$STEP" == "multiqc" ]]; then
             run_multiqc_safe qualimap "${output_map_result}" "${output_multiqc}/multiqc_qualimap_${IN_DIR_NAME}"
         fi
 
         # [4] Samtools (stats等) のみ抽出
-        if [[ "$STEP" == "all" || "$STEP" == "bwa" ]]; then
+        if [[ "$STEP" == "all" || "$STEP" == "multiqc" ]]; then
             run_multiqc_safe samtools "${output_map_result}" "${output_multiqc}/multiqc_samtools_${IN_DIR_NAME}"
         fi
 
         # [5] Picard (MarkDuplicates等) のみ抽出
-        if [[ "$STEP" == "all" || "$STEP" == "bwa" ]]; then
+        if [[ "$STEP" == "all" || "$STEP" == "multiqc" ]]; then
             run_multiqc_safe picard "${output_map_result}" "${output_multiqc}/multiqc_picard_${IN_DIR_NAME}"
         fi
 

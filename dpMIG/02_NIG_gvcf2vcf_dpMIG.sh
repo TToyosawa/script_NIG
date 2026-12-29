@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# パイプの途中で失敗したコマンドも検知できるようにする
+set -o pipefail
+
 #######################################
 # 0. ソフトウェア実行用関数の定義（保守・アップデート用）
 #######################################
@@ -153,8 +156,10 @@ case "$MODE" in
         echo "=== [Setup] Starting Pipeline for ${IN_DIRS} (Step: ${STEP}) ==="
 
         if [[ -d "$error" || -d "$log" ]] && [[ "$STEP" == "all" ]]; then
-            echo "Cleaning up old error and logs..."
-            rm -rf "$error" "$log"
+            echo "Cleaning up old error and logs of this script..."
+            #このスクリプトが作成したファイルだけを削除する（同じ出力先にある fastq2gvcf のログは残す）
+            rm -f "$log"/genotype_*.log "$log"/concatenate_vcf.log "$log"/calculate_threshold.log "$log"/gatk_filtering.log \
+                  "$error"/genomicsdbimport_* "$error"/genotypegvcfs_* "$error"/concatenate_vcf "$error"/gatk_filtering_*
         fi
 
         #各種ディレクトリの作成
@@ -172,7 +177,7 @@ case "$MODE" in
             echo "Merging gVCF files for samples with multiple gVCF files..."
             while read ID; do
                 ID=$(basename ${ID} .g.vcf.gz)
-                files=$(find "${IN_DIRS[@]}" -name "${ID}.g.vcf.gz")
+                files=$(find -L "${IN_DIRS[@]}" -type f -name "${ID}.g.vcf.gz")
                 count=$(echo "$files" | wc -l)
                 out_gvcf="${combined_gvcf_dir}/${ID}.g.vcf.gz"
 
@@ -202,13 +207,18 @@ case "$MODE" in
                 #サンプル名のみの抜き出し
                 ID=$(basename ${GVCF} .g.vcf.gz)
                 #探索
-                filepaths=$(find "${IN_DIRS[@]}" -name "${ID}.g.vcf.gz")
+                filepaths=$(find -L "${IN_DIRS[@]}" -type f -name "${ID}.g.vcf.gz")
                 count=$(echo "$filepaths" | wc -l)
                 #条件分岐 
                 if [ "$count" -gt 1 ]; then
                     gvcfpath=$(find "${combined_gvcf_dir}" -name "${ID}.g.vcf.gz")
                 else
                     gvcfpath="${filepaths}"
+                fi
+                #gvcfが見つからない個体がある場合は、ジョブを投入せずに終了する
+                if [ -z "${gvcfpath}" ]; then
+                    echo "Error: gVCF file not found for sample '${ID}'." >&2
+                    exit 1
                 fi
                 echo -e "${ID}\t${gvcfpath}" >> ${samplemap}
             done < ${samplelist}
@@ -368,23 +378,39 @@ case "$MODE" in
             #染色体ごとのVCFを結合
             #######################################
             sample_number=$(wc -l < "${samplelist_dir}/sample_list_gvcf2vcf.txt")
-            : > ${samplelist_dir}/vcf_list_concatenate.txt  # ファイルを空にして上書き
-            cat "${chrlist}" | while read chrom; do
-            ls "${output_genotypegvcfs}/${chrom}/${chrom}.vcf.gz" >> ${samplelist_dir}/vcf_list_concatenate.txt
-            done
+            vcf_list="${samplelist_dir}/vcf_list_concatenate.txt"
+            raw_vcf="${output_genotypegvcfs}/raw_${sample_number}.vcf.gz"
 
-            run_bcftools concat --threads ${SLURM_CPUS_PER_TASK} -O u -f ${samplelist_dir}/vcf_list_concatenate.txt \
-            | run_bcftools sort -T ~/ -O z -o "${output_genotypegvcfs}/raw_${sample_number}.vcf.gz"
+            #結合の失敗を記録して終了する関数
+            fail_concatenate() {
+                echo "Concatenation failed: $1" >&2
+                echo "Concatenation failed: $1" >> "${error}/concatenate_vcf"
+                exit 1
+            }
+
+            #染色体ごとのVCFのリストを作成（1つでも欠けている場合は結合しない）
+            : > "${vcf_list}"  # ファイルを空にして上書き
+            missing_chrs=()
+            while read -r chrom; do
+                chr_vcf="${output_genotypegvcfs}/${chrom}/${chrom}.vcf.gz"
+                if [ -s "${chr_vcf}" ]; then
+                    echo "${chr_vcf}" >> "${vcf_list}"
+                else
+                    missing_chrs+=("${chrom}")
+                fi
+            done < "${chrlist}"
+            if [ ${#missing_chrs[@]} -gt 0 ]; then
+                fail_concatenate "VCF not found for: ${missing_chrs[*]}"
+            fi
+
+            #結合が成功した場合だけ、最終的なファイル名に変更する
+            run_bcftools concat --threads ${SLURM_CPUS_PER_TASK} -O u -f "${vcf_list}" \
+            | run_bcftools sort -T ~/ -O z -o "${raw_vcf}.partial" \
+            || fail_concatenate "bcftools concat/sort"
+            mv -f "${raw_vcf}.partial" "${raw_vcf}" || fail_concatenate "rename"
 
             #インデックス作成
-            run_gatk IndexFeatureFile -I "${output_genotypegvcfs}/raw_${sample_number}.vcf.gz"
-
-            #エラーリスト作成
-            if [ $? -ne 0 ]; then
-                echo "Concatenation failed" >&2
-                echo "Concatenation failed" >> ${error}/concatenate_vcf
-                exit 1
-            fi
+            run_gatk IndexFeatureFile -I "${raw_vcf}" || fail_concatenate "IndexFeatureFile"
 
         fi
         ;;
