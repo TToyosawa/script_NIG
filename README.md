@@ -2,24 +2,47 @@
 遺伝研のスパコンを使って解析するとき用のスクリプト
 
 ## 基本構造
-1. 出力ディレクトリやアダプター配列/リファレンス配列の設定
-2. 一度のみ必要な処理（インデックス作成など）
-3. ヒアドキュメントによる並列処理スクリプトの記述（基本的には個体ごと）
-4. sbatchでのスクリプト投入
+1. オプションの読み込みと出力ディレクトリの設定
+2. 一度のみ必要な処理（インデックスやサンプルリストの作成など）
+3. 同じスクリプトをsbatchで投入し、個体ごと、または染色体ごとに並列処理
 
 ## 種類
-* Quality check & trimming & mapping & SNP call（fastq~gvcf, 個体ごとに並列, Haplotypecallerでは染色体ごとでも並列）
-* jointgenotyping（gvcf~vcf, 染色体毎に並列)
-* hardfiltering
+WGS用は`WGS/`、dpMIG用は`dpMIG/`にある
 
-(追加予定...)
+* `01_NIG_fastq2gvcf_*.sh`：Quality check、トリミング、マッピング、SNP call（fastq~gvcf、個体ごとに並列）
+* `02_NIG_gvcf2vcf_*.sh`：jointgenotyping（染色体ごとに並列）、VCFの結合、閾値の計算、hardfiltering（gvcf~vcf）
+* `python/`：`02`が使う、グラフの描画と閾値の計算用のスクリプト
 
 ## 使い方
-正しく引数を指定すれば自動でできるようになっている
+ディレクトリやファイルは絶対パスで指定する。すべてのオプションは`-h`で確認できる
 
-* Quality check~SNP callは**fastqファイル**が入っているディレクトリの絶対パスを引数に指定
-* jointgenotypingは**gvcfファイル**が入っているディレクトリの絶対パスを引数に指定
-* hardfilteringは**染色体毎のvcfファイル**が入っているディレクトリの絶対パスを引数に指定
+### fastq~gvcf
+```
+bash WGS/01_NIG_fastq2gvcf_WGS.sh -i <fastqのディレクトリ> -o <出力ディレクトリ> -r <リファレンス.fna>
+bash dpMIG/01_NIG_fastq2gvcf_dpMIG.sh -i <fastqのディレクトリ> -o <出力ディレクトリ> -r <リファレンス.fna> -a dpMIG/dpMIG_primer_fastp.fa
+```
+* fastqのファイル名は、R1が`_1`、R2が`_2`で終わり、拡張子は`.fq.gz`、`.fastq.gz`、`.fq`、`.fastq`のいずれか
+* `_DKDL`以降、または`_L001`などのレーン名以降を除いた部分を個体名とし、同じ個体のファイルはBAMの段階で結合する
+* gvcfは`<出力ディレクトリ>/gvcf`に出力される
+
+### gvcf~vcf
+```
+bash WGS/02_NIG_gvcf2vcf_WGS.sh -i <gvcfのディレクトリ> -o <出力ディレクトリ> -r <リファレンス.fna> -v <Python仮想環境> --py WGS/python
+```
+* dpMIGも同じオプションで、`dpMIG/`のスクリプトを使う
+* `-i`は複数回指定できる
+
+### 一部の処理だけを実行する場合
+`-s`（`--step`）で処理を指定する
+
+| スクリプト | 指定できる処理 |
+| --- | --- |
+| WGSの`01` | `fastqc_raw` `fastp` `fastqc_trim` `bwa` `picard` `qualimap` `gatk` `multiqc` |
+| dpMIGの`01` | `fastqc_raw` `fastp` `fastqc_trim` `bwa` `gatk` |
+| `02` | `genomicsdbimport` `genotypegvcfs` `concatenate` `calculate_threshold` `gatk_filtering` |
+
+### 失敗した場合
+失敗した個体や染色体は`<出力ディレクトリ>/error`に、詳細は`<出力ディレクトリ>/log`に記録される
 
 ## 中間ファイルの削除（WGS/01_NIG_fastq2gvcf_WGS.sh）
 `--step all`（標準）で実行した場合、各処理の成功を確認した後に、不要になった中間ファイルを個体ごとに削除する
