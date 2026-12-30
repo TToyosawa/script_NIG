@@ -21,25 +21,20 @@
 * jointgenotypingは**gvcfファイル**が入っているディレクトリの絶対パスを引数に指定
 * hardfilteringは**染色体毎のvcfファイル**が入っているディレクトリの絶対パスを引数に指定
 
-## 入力fastqのファイル名（WGSのfastq~gvcfのみ）
-* R1は`_1`、R2は`_2`で終わり、拡張子は`.fq.gz`、`.fastq.gz`、`.fq`、`.fastq`のいずれか
-* `_DKDL`以降、または末尾のレーン名（`_L001`など）を除いた部分を個体名とし、個体名が完全に一致するファイルだけをマージする
-* R2がない、または以前のマージ済みファイルが元fastqと一致しない場合は、ジョブを投入せずに終了する
-
-## 中間ファイルの削除（WGSのfastq~gvcfのみ）
-各ステップの成功を確認した後、不要になった中間ファイルを個体ごとに削除する
+## 中間ファイルの削除（WGS/01_NIG_fastq2gvcf_WGS.sh）
+`--step all`（標準）で実行した場合、各処理の成功を確認した後に、不要になった中間ファイルを個体ごとに削除する
 
 | 削除するファイル | 削除のタイミング |
 | --- | --- |
 | unpaired fastq | fastpの成功後 |
-| 複数ファイルをマージしたfastq | fastpの成功後 |
 | トリミング後fastq | マッピングの成功後 |
-| `*_sorted.bam` | FixMateInformationの成功後 |
-| `*_sorted_fixmate.bam` | MarkDuplicatesの成功後 |
-| `*_sorted_fixmate_mkdup.bam` | 標準では残す。`keep_final_bam="false"`にするとgvcfの作成後に削除 |
+| レーン別の`*_sorted.bam`（複数レーンの場合） | BAMの結合の成功後 |
+| 重複除去前の`*_sorted.bam` / `*_merged_sorted.bam` | MarkDuplicatesの成功後 |
+| 最終BAM（`*_mkdup.bam`） | 標準では残す。`--delete-final-bam`を指定するとgvcfの作成後に削除 |
 
-* 引数で指定したディレクトリの元fastqは削除しない
-* 途中のステップが失敗した個体は、そのステップの入力を残して処理を終了する（`~/error/WGS/`に記録）
+* 入力ディレクトリの元fastqは削除しない
+* 途中の処理が失敗した個体は、その処理の入力を残して終了する（出力ディレクトリの`error/`に記録）
+* `--step`で処理を個別に指定した場合は、中間ファイルを削除しない
 
 ## スクリプトの解説
 後日追記予定

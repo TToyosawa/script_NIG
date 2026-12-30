@@ -88,6 +88,32 @@ derive_sample_name() {
 }
 
 
+# BAMファイルが空でなく、途中で切れていないかを確認する
+check_bam() {
+    [[ -s "$1" ]] && run_samtools quickcheck -v "$1"
+}
+
+# 不要になった中間ファイルを削除する（STEP が all の場合のみ）
+# 必ず、そのファイルを入力とする処理の成功を確認した後に呼び出す
+remove_intermediate() {
+    [[ "$STEP" == "all" ]] || return 0
+    local f
+    for f in "$@"; do
+        if [[ -f "$f" ]]; then
+            rm -f -- "$f" && echo "[Delete] $f"
+        fi
+    done
+    return 0
+}
+
+# 処理の失敗を記録し、その個体の処理を終了する（失敗した処理の入力ファイルは残る）
+#   第1引数: エラーリストの名前 / 第2引数: 記録する内容
+fail_sample() {
+    echo "$2" >> "${error}/$1_${sample_name}"
+    echo "Error: $1 failed for ${sample_name} ($2). Input files are kept." >&2
+    exit 1
+}
+
 #######################################
 # 1. オプションの設定
 #######################################
@@ -98,6 +124,7 @@ OUT_DIR=""
 STEP="all"
 ADAPTER_FILE=""   # デフォルト値をセットする場合はここに記述
 REF_FILE=""       # デフォルト値をセットする場合はここに記述
+DELETE_FINAL_BAM="false"   # true の場合、gvcf の作成後に最終BAM (*_mkdup.bam) も削除する
 
 #モードのリスト（変数名を VALID_STEPS に統一）
 VALID_STEPS="all fastqc_raw fastp fastqc_trim bwa qualimap picard gatk multiqc"
@@ -113,6 +140,7 @@ usage() {
   echo "  -r, --reference <fasta>   Reference fasta file"
   echo "  -s, --step <step>         Step to execute. Default is 'all'."
   echo "                            Valid steps: ${VALID_STEPS}"
+  echo "      --delete-final-bam    Also delete the final BAM (*_mkdup.bam) after GVCF creation (step 'all' only)."
   #echo "  -m, --mode <mode>         Internal use for SLURM job submission."
   echo "  -h, --help                Show this help message"
   exit 1
@@ -137,6 +165,7 @@ while [[ $# -gt 0 ]]; do
         -r|--reference) require_arg "$1" "$2"; REF_FILE="$2"; shift 2 ;;
         -m|--mode)      require_arg "$1" "$2"; MODE="$2"; shift 2 ;;
         -s|--step)      require_arg "$1" "$2"; STEP="$2"; shift 2 ;;
+        --delete-final-bam) DELETE_FINAL_BAM="true"; shift ;;
         -h|--help)      usage ;;
         *) echo "Error: Invalid option '$1'." >&2; usage ;;
     esac
@@ -292,6 +321,9 @@ case "$MODE" in
         if [[ -n "$REF_FILE" ]]; then
             sbatch_extra_args+=(--reference "$REF_FILE")
         fi
+        if [[ "$DELETE_FINAL_BAM" == "true" ]]; then
+            sbatch_extra_args+=(--delete-final-bam)
+        fi
 
         job_id=""
         if [[ "$STEP" != "multiqc" ]]; then
@@ -402,13 +434,17 @@ case "$MODE" in
                 run_fastp -i "${FASTQ_PATH}" -I "${FASTQ_PATH_rev}" -o "${out_fwd}" -O "${out_rev}" \
                 --unpaired1 "${UNPAIRED_DIR}/${unit}_1_unpaired.fq.gz" --unpaired2 "${UNPAIRED_DIR}/${unit}_2_unpaired.fq.gz" \
                 --html "${output_trim}/html_reports/${unit}_fastp_report.html" --json "${output_trim}/json_reports/${unit}_fastp_report.json" \
-                --allow_gap_overlap_trimming -l 50 -g -3 --cut_tail_mean_quality 30 -c -w "${THREADS}" || echo "${unit}" >> "${error}/trim_${sample_name}"
+                --allow_gap_overlap_trimming -l 50 -g -3 --cut_tail_mean_quality 30 -c -w "${THREADS}" || fail_sample trim "${unit}"
+
+                # unpaired FASTQ は以降の処理で使わないため削除
+                remove_intermediate "${UNPAIRED_DIR}/${unit}_1_unpaired.fq.gz" "${UNPAIRED_DIR}/${unit}_2_unpaired.fq.gz"
             fi
 
             # [3] FastQC (Trimmed)
+            trim_fastqc_ok="true"
             if [[ "$STEP" == "all" || "$STEP" == "fastqc_trim" ]]; then
                 mkdir -p "${output_trim_fastqc}"
-                run_fastqc --nogroup -q -t "${THREADS}" -o "${output_trim_fastqc}" "${out_fwd}" "${out_rev}" || echo "${unit}" >> "${error}/trim_fastqc_${sample_name}"
+                run_fastqc --nogroup -q -t "${THREADS}" -o "${output_trim_fastqc}" "${out_fwd}" "${out_rev}" || { trim_fastqc_ok="false"; echo "${unit}" >> "${error}/trim_fastqc_${sample_name}"; }
             fi
 
             # [4] Mapping (BWA-MEM2 -> Samtools Sort)
@@ -417,9 +453,15 @@ case "$MODE" in
                 run_bwa mem \
                     -t "${THREADS}" -M -R "@RG\tID:${rg_id}\tLB:WGS\tPL:ILLUMINA\tPU:${rg_id}\tSM:${sample_name}" \
                     "${REF_FILE}" "${out_fwd}" "${out_rev}" | \
-                run_samtools sort -@ "${THREADS}" > "${lane_bam}"
+                run_samtools sort -@ "${THREADS}" > "${lane_bam}" || fail_sample bwa "${FASTQ_PATH}"
 
-                run_samtools index -@ "${THREADS}" "${lane_bam}" || echo "${FASTQ_PATH}" >> "${error}/bwa_${sample_name}"
+                run_samtools index -@ "${THREADS}" "${lane_bam}" || fail_sample bwa "${FASTQ_PATH}"
+                check_bam "${lane_bam}" || fail_sample bwa "${FASTQ_PATH}"
+
+                # トリミング後 FASTQ の削除（FastQC が失敗した場合は、再実行できるように残す）
+                if [[ "$trim_fastqc_ok" == "true" ]]; then
+                    remove_intermediate "${out_fwd}" "${out_rev}"
+                fi
             fi
 
             LANE_BAMS+=("${lane_bam}")
@@ -442,29 +484,42 @@ case "$MODE" in
         if [[ "$STEP" == "all" || "$STEP" == "bwa" ]]; then
             if [ ${#LANE_BAMS[@]} -gt 1 ]; then
                 echo "Merging ${#LANE_BAMS[@]} BAM files for ${sample_name}..."
-                run_samtools merge -f -@ "${THREADS}" -o "${merged_sorted_bam}" "${LANE_BAMS[@]}"
-                run_samtools index -@ "${THREADS}" "${merged_sorted_bam}"
+                run_samtools merge -f -@ "${THREADS}" -o "${merged_sorted_bam}" "${LANE_BAMS[@]}" || fail_sample merge "${sample_name}"
+                run_samtools index -@ "${THREADS}" "${merged_sorted_bam}" || fail_sample merge "${sample_name}"
+                check_bam "${merged_sorted_bam}" || fail_sample merge "${sample_name}"
+
+                # 結合前のレーン別 BAM を削除
+                for lane_bam in "${LANE_BAMS[@]}"; do
+                    remove_intermediate "${lane_bam}" "${lane_bam}.bai"
+                done
             else
                 echo "Only 1 lane found for ${sample_name}. Skipping merge process."
             fi
         fi
 
         # [5] MarkDuplicates (Merged BAM に対して実行)
+        map_qc_ok="true"
         if [[ "$STEP" == "all" || "$STEP" == "picard" ]]; then
             mkdir -p "${output_bam}" "${output_map_result}"
             if [[ ! -f "$picard_input" ]]; then
                 echo "Error: input BAM not found for ${sample_name} (looked for ${picard_input}). Please run the 'bwa' step first." >&2
-                echo "${sample_name}" >> "${error}/mkdup_${sample_name}"
+                fail_sample mkdup "${sample_name}"
             else
                 echo "Running Picard MarkDuplicates..."
                 run_picard MarkDuplicates \
                     -I "${picard_input}" -O "${picard_output}" -M "${output_map_result}/${sample_name}_mkdup_metrics.txt" \
                     --REMOVE_DUPLICATES true --OPTICAL_DUPLICATE_PIXEL_DISTANCE 2500 \
                     --CREATE_INDEX true --VALIDATION_STRINGENCY LENIENT \
-                    || echo "${sample_name}" > "${error}/mkdup_${sample_name}"
+                    || fail_sample mkdup "${sample_name}"
+                check_bam "${picard_output}" || fail_sample mkdup "${sample_name}"
 
-                run_samtools stats -@ "${THREADS}" "${picard_output}" > "${output_map_result}/${sample_name}_map_result_samtools.txt"
-                run_qualimap bamqc -bam "${picard_output}" -nt "${THREADS}" -outdir "${output_map_result}/${sample_name}_qualimap"
+                # 重複除去前の BAM を削除
+                remove_intermediate "${picard_input}" "${picard_input}.bai"
+
+                run_samtools stats -@ "${THREADS}" "${picard_output}" > "${output_map_result}/${sample_name}_map_result_samtools.txt" \
+                    || { map_qc_ok="false"; echo "${sample_name}" >> "${error}/map_qc_${sample_name}"; }
+                run_qualimap bamqc -bam "${picard_output}" -nt "${THREADS}" -outdir "${output_map_result}/${sample_name}_qualimap" \
+                    || { map_qc_ok="false"; echo "${sample_name}" >> "${error}/map_qc_${sample_name}"; }
             fi
         fi
 
@@ -481,13 +536,21 @@ case "$MODE" in
 
             if [[ ! -f "$gatk_input" ]]; then
                 echo "Error: mkdup BAM not found for ${sample_name} (looked for ${gatk_input}). Please run the 'picard' step first." >&2
-                echo "${sample_name}" >> "${error}/gatk_${sample_name}"
+                fail_sample gatk "${sample_name}"
             else
                 echo "Running GATK HaplotypeCaller..."
                 run_gatk HaplotypeCaller \
                     -I "${gatk_input}" -ERC GVCF -R "${REF_FILE}" -O "${output_gvcf}/${sample_name}.g.vcf.gz" \
                     --heterozygosity 0.001 --indel-heterozygosity 0.001 \
-                    || echo "${sample_name}" > "${error}/gatk_${sample_name}"
+                    || fail_sample gatk "${sample_name}"
+                if [[ ! -s "${output_gvcf}/${sample_name}.g.vcf.gz" || ! -s "${output_gvcf}/${sample_name}.g.vcf.gz.tbi" ]]; then
+                    fail_sample gatk "${sample_name}"
+                fi
+
+                # 最終 BAM の削除（--delete-final-bam を指定し、マッピングの QC も成功した場合のみ）
+                if [[ "$DELETE_FINAL_BAM" == "true" && "$map_qc_ok" == "true" ]]; then
+                    remove_intermediate "${gatk_input}" "${gatk_input%.bam}.bai"
+                fi
             fi
         fi
 
