@@ -8,8 +8,15 @@ set -o pipefail
 #######################################
 # バージョンやパスが変わった場合はここを変更
 
-run_gatk() { singularity exec /usr/local/biotools/g/gatk4:4.6.2.0--py310hdfd78af_0 gatk "$@"; }
+run_gatk() { singularity exec /usr/local/biotools/g/gatk4:4.6.2.0--py310hdfd78af_0 gatk --java-options "-Xmx${JAVA_MEM_MB}m" "$@"; }
+run_picard() { singularity exec /usr/local/biotools/p/picard:3.4.0--hdfd78af_0 picard "-Xmx${JAVA_MEM_MB}m" "$@"; }
+run_samtools() { singularity exec /usr/local/biotools/s/samtools:1.23.1--ha83d96e_0 samtools "$@"; }
 run_bcftools() { singularity exec /usr/local/biotools/b/bcftools:1.22--h3a4d415_1 bcftools "$@"; }
+
+# Javaのメモリ上限 (MB)：ジョブに割り当てられたメモリの8割
+# 残りの2割は、Java以外の部分（GenomicsDBのライブラリなど）が使う
+# sbatch の --mem-per-cpu と --cpus-per-task を変更すれば、自動で変わる
+JAVA_MEM_MB=$(( ${SLURM_MEM_PER_CPU:-16384} * ${SLURM_CPUS_PER_TASK:-1} * 80 / 100 ))
 
 #######################################
 # 1．オプションの設定
@@ -21,6 +28,7 @@ OUT_DIR=""
 STEP="all"
 REF_FILE=""
 PARTITION="epyc"
+INCLUDE_NON_VARIANT="false"   # true の場合、変異のないサイトも raw VCF に出力する
 
 VALID_STEPS="all genomicsdbimport genotypegvcfs concatenate calculate_threshold gatk_filtering"
 
@@ -34,6 +42,7 @@ usage() {
     echo "  -p, --partition <name>    SLURM partition to use(epyc/rome/medium). Default is 'epyc'."
     echo "  -v, --virtual-env <path>  Path to Python virtual environment for threshold calculation."
     echo "  --py, --python-script <path> Path to Python script directory for threshold calculation."
+    echo "  --include-non-variant-sites  Also output non-variant sites to the raw VCF (steps 'all'/'genotypegvcfs')."
     echo "  -s, --step <step>         Step to execute. Default is 'all'."
     echo "                            Valid steps: ${VALID_STEPS}"
     echo "  -m, --mode <mode>         Internal use for SLURM job submission."
@@ -85,6 +94,8 @@ while [[ $# -gt 0 ]]; do
             require_arg "$1" "$2"
             MODE="$2"
             shift 2 ;;
+        --include-non-variant-sites)
+            INCLUDE_NON_VARIANT="true"; shift ;;
         -h|--help)
             usage ;;
         *) echo "ERROR: Invalid option '$1'." >&2; usage ;;
@@ -113,7 +124,7 @@ if [[ "$MODE" == "setup" ]]; then
     if [[ "$STEP" == "all" || "$STEP" == "genomicsdbimport" || "$STEP" == "genotypegvcfs" || "$STEP" == "concatenate" ]]; then
         : "${REF_FILE:?Error: -r or --reference is required.}"
     fi
-elif [[ "$MODE" == "genotype" ]]; then
+elif [[ "$MODE" == "genotype" || "$MODE" == "merge_bam" ]]; then
     : "${REF_FILE:?Error: -r or --reference is required for genotype mode.}"
 fi
 
@@ -149,6 +160,8 @@ else
     chrlist="${chrlist_dir}/chrlist.txt"
 fi
 samplemap="${samplelist_dir}/sample_map_gvcf2vcf.txt"
+merge_bam_list="${samplelist_dir}/merge_bam_list.txt"   # BAMの結合が必要な個体のリスト（個体名とBAMのパスをタブ区切り）
+merged_bam_dir="$OUT_DIR/intermediate/merged_bam"
 
 # sbatch に渡す追加オプション
 sbatch_extra_args=()
@@ -160,6 +173,9 @@ if [[ -n "$virtual_env_py" ]]; then
 fi
 if [[ -n "$python_script" ]]; then
     sbatch_extra_args+=(--python-script "$python_script")
+fi
+if [[ "$INCLUDE_NON_VARIANT" == "true" ]]; then
+    sbatch_extra_args+=(--include-non-variant-sites)
 fi
 
 
@@ -176,8 +192,8 @@ case "$MODE" in
         if [[ -d "$error" || -d "$log" ]] && [[ "$STEP" == "all" ]]; then
             echo "Cleaning up old error and logs of this script..."
             #このスクリプトが作成したファイルだけを削除する（同じ出力先にある fastq2gvcf のログは残す）
-            rm -f "$log"/genotype_*.log "$log"/concatenate_vcf.log "$log"/calculate_threshold.log "$log"/gatk_filtering.log \
-                  "$error"/genomicsdbimport_* "$error"/genotypegvcfs_* "$error"/concatenate_vcf "$error"/gatk_filtering_*
+            rm -f "$log"/merge_bam_*.log "$log"/genotype_*.log "$log"/concatenate_vcf.log "$log"/calculate_threshold.log "$log"/gatk_filtering.log \
+                  "$error"/merge_bam_* "$error"/genomicsdbimport_* "$error"/genotypegvcfs_* "$error"/concatenate_vcf "$error"/calculate_threshold "$error"/gatk_filtering_*
         fi
 
         #各種ディレクトリの作成
@@ -186,60 +202,65 @@ case "$MODE" in
                  "$samplelist_dir" "$chrlist_dir" "$combined_gvcf_dir" "$gatk_filtering_dir" "$snp_count_dir"
 
         if [[ "$STEP" == "all" || "$STEP" == "genomicsdbimport" || "$STEP" == "genotypegvcfs" ]]; then
-            #genomicsDBImport用のサンプルリストの作成
+            #gvcfファイルの一覧（個体名、実際のパス、見つかったパス）の作成
+            #同じファイルが複数の経路で見つかった場合は1つにまとめ、このスクリプトが作成したgvcfは除く
+            gvcf_table="${samplelist_dir}/gvcf_table_gvcf2vcf.txt"
+            combined_real=$(realpath "$combined_gvcf_dir")
+            find -L "${IN_DIRS[@]}" -type f -name "*.g.vcf.gz" | sort | while IFS= read -r gvcf; do
+                gvcf_real=$(realpath "$gvcf")
+                [[ "$gvcf_real" == "$combined_real"/* ]] && continue
+                printf '%s\t%s\t%s\n' "$(basename "$gvcf" .g.vcf.gz)" "$gvcf_real" "$gvcf"
+            done | awk -F '\t' '!seen[$1 FS $2]++' > "${gvcf_table}"
+
+            #サンプルリストの作成
             samplelist=${samplelist_dir}/sample_list_gvcf2vcf.txt
-            find -L "${IN_DIRS[@]}" -type f -name "*.g.vcf.gz" | xargs -n 1 basename | sort | uniq > ${samplelist}
+            cut -f 1 "${gvcf_table}" | sort -u > "${samplelist}"
+            if [ ! -s "${samplelist}" ]; then
+                echo "Error: No *.g.vcf.gz files found in: ${IN_DIRS[*]}" >&2
+                exit 1
+            fi
+        fi
 
-            #同一個体のgvcfファイルのマージ処理
-            if [[ "$STEP" == "all" || "$STEP" == "genomicsdbimport" ]]; then
-                echo "Merging gVCF files for samples with multiple gVCF files..."
-                while read ID; do
-                    ID=$(basename ${ID} .g.vcf.gz)
-                    files=$(find -L "${IN_DIRS[@]}" -type f -name "${ID}.g.vcf.gz")
-                    count=$(echo "$files" | wc -l)
-                    out_gvcf="${combined_gvcf_dir}/${ID}.g.vcf.gz"
+        if [[ "$STEP" == "all" || "$STEP" == "genomicsdbimport" ]]; then
+            #samplemapの作成
+            #gvcfが1つの個体はそのファイルを使う
+            #複数ある個体は、gvcfではなく元のBAMを結合して変異を検出し直したgvcfを使う（merge_bam で作成）
+            echo "Creating sample map..."
+            : > "${samplemap}"
+            : > "${merge_bam_list}"
+            missing_bam=0
+            while IFS= read -r ID; do
+                mapfile -t gvcfs < <(awk -F '\t' -v id="$ID" '($1 "") == (id "") {print $2}' "${gvcf_table}")
+                if [ ${#gvcfs[@]} -eq 1 ]; then
+                    gvcfpath=$(awk -F '\t' -v id="$ID" '($1 "") == (id "") {print $3}' "${gvcf_table}")
+                else
+                    echo "  ${ID}: ${#gvcfs[@]} gVCF files found. Their BAM files will be merged."
+                    bams=()
+                    for gvcf in "${gvcfs[@]}"; do
+                        #fastq2gvcf の出力先では、gvcf/ と同じ階層の intermediate/bam/ に最終BAMがある
+                        bam_dir="$(dirname "$(dirname "$gvcf")")/intermediate/bam"
+                        bam=""
+                        for f in "${bam_dir}/${ID}_merged_sorted_mkdup.bam" "${bam_dir}/${ID}_sorted_mkdup.bam"; do
+                            #両方ある場合は新しいほうを使う
+                            if [[ -s "$f" ]] && [[ -z "$bam" || "$f" -nt "$bam" ]]; then bam="$f"; fi
+                        done
+                        if [[ -z "$bam" ]]; then
+                            echo "Error: BAM file for ${gvcf} not found in ${bam_dir}" >&2
+                            missing_bam=$((missing_bam + 1))
+                        else
+                            bams+=("$bam")
+                        fi
+                    done
+                    (IFS=$'\t'; echo "${ID}"$'\t'"${bams[*]}") >> "${merge_bam_list}"
+                    gvcfpath="${combined_gvcf_dir}/${ID}.g.vcf.gz"
+                fi
+                printf '%s\t%s\n' "${ID}" "${gvcfpath}" >> "${samplemap}"
+            done < "${samplelist}"
 
-                    # 既に存在する場合はスキップ
-                    if [ -s "$out_gvcf" ] && [ -s "$out_gvcf".tbi ]; then
-                        echo "  [Skip] Already processed: $ID"
-                        continue
-                    fi
-
-                    if [ "$count" -gt 1 ]; then
-                        echo "  Merging $count files for $ID..."
-                        v_args=""
-                        for f in $files; do v_args="${v_args} -V $f"; done
-
-                        # Singularityを介して実行
-                        singularity exec /usr/local/biotools/g/gatk4:4.6.2.0--py310hdfd78af_0 \
-                        gatk --java-options "-Xmx16g" CombineGVCFs \
-                          -R "${REF_FILE}" ${v_args} -O "${out_gvcf}"
-                    fi
-                done < ${samplelist}
-
-                #samplemapの作成
-                #与えられているのはサンプル名なので，サンプル名でinputディレクトリ内を探索して複数ファイルがあればマージディレクトリを参照する
-                echo "Creating sample map..."
-                > ${samplemap}  # ファイルを空にして上書き
-                while read GVCF; do
-                    #サンプル名のみの抜き出し
-                    ID=$(basename ${GVCF} .g.vcf.gz)
-                    #探索
-                    filepaths=$(find -L "${IN_DIRS[@]}" -type f -name "${ID}.g.vcf.gz")
-                    count=$(echo "$filepaths" | wc -l)
-                    #2つ以上あるかないかで条件分岐 
-                    if [ "$count" -gt 1 ]; then
-                        gvcfpath=$(find "${combined_gvcf_dir}" -name "${ID}.g.vcf.gz")
-                    else
-                        gvcfpath="${filepaths}"
-                    fi
-                    #gvcfが見つからない個体がある場合は、ジョブを投入せずに終了する
-                    if [ -z "${gvcfpath}" ]; then
-                        echo "Error: gVCF file not found for sample '${ID}'." >&2
-                        exit 1
-                    fi
-                    echo -e "${ID}\t${gvcfpath}" >> ${samplemap}
-                done < ${samplelist}
+            if [ "$missing_bam" -gt 0 ]; then
+                echo "Error: ${missing_bam} BAM file(s) required for merging were not found. No jobs were submitted." >&2
+                echo "Run the fastq2gvcf script with all FASTQ files of the individual in one input directory, and use only that gVCF." >&2
+                exit 1
             fi
         fi
 
@@ -256,8 +277,26 @@ case "$MODE" in
         fi
 
         #ジョブの投入
+        #同じ個体のBAMの結合と変異の再検出（必要な個体がある場合のみ）
+        dependency_merge=""
+        if [[ "$STEP" == "all" || "$STEP" == "genomicsdbimport" ]] && [[ -s "${merge_bam_list}" ]]; then
+            job_id_merge=$(sbatch --parsable \
+                --job-name="mergebam_${IN_DIR_NAMES}" \
+                --partition=${PARTITION} --mem-per-cpu=16G --cpus-per-task=16 --time=2-00:00:00 \
+                --array=1-$(wc -l < "${merge_bam_list}") \
+                --output="/dev/null" --error="/dev/null" \
+                "$SCRIPT_PATH" --input null --output "${OUT_DIR}" "${sbatch_extra_args[@]}" \
+                --mode merge_bam --step "${STEP}")
+            if [[ -z "$job_id_merge" ]]; then
+                echo "Error: Failed to submit the BAM merging job." >&2
+                exit 1
+            fi
+            dependency_merge="--dependency=afterok:$job_id_merge"
+            echo "Submitted BAM Merging Array Job ID: $job_id_merge"
+        fi
+
         if [[ "$STEP" == "all" || "$STEP" == "genomicsdbimport" || "$STEP" == "genotypegvcfs" ]]; then
-            job_id=$(sbatch --parsable \
+            job_id=$(sbatch ${dependency_merge} --parsable \
                 --job-name="gvcf2vcf_${IN_DIR_NAMES}" \
                 --partition=${PARTITION} --mem-per-cpu=64G --cpus-per-task=1 --time=2-00:00:00 \
                 --array=1-${TOTAL_CHRS} \
@@ -325,6 +364,58 @@ case "$MODE" in
         ;;
     
     ###################################
+    # [merge_bam]同じ個体のBAMの結合と変異の再検出
+    ###################################
+    merge_bam)
+        IFS=$'\t' read -r -a fields < <(sed -n "${SLURM_ARRAY_TASK_ID}p" "${merge_bam_list}")
+        ID="${fields[0]}"
+        bams=("${fields[@]:1}")
+
+        exec > "${log}/merge_bam_${ID}.log" 2>&1
+        echo "Merging BAM files for ${ID}:"
+        printf '  %s\n' "${bams[@]}"
+
+        fail_merge_bam() {
+            echo "BAM merging failed for ${ID}: $1" >&2
+            echo "${ID}: $1" >> "${error}/merge_bam_${ID}"
+            exit 1
+        }
+
+        mkdir -p "${merged_bam_dir}"
+        merged_bam="${merged_bam_dir}/${ID}_merged.bam"
+        mkdup_bam="${merged_bam_dir}/${ID}_merged_mkdup.bam"
+        out_gvcf="${combined_gvcf_dir}/${ID}.g.vcf.gz"
+
+        #前回と同じBAM（パス、サイズ、更新時刻）から作成済みの場合はスキップする
+        source_record="${combined_gvcf_dir}/${ID}.source_bams.txt"
+        source_info=$(stat -L -c '%n %s %Y' "${bams[@]}") || fail_merge_bam "input BAM not found"
+        if [[ -s "$out_gvcf" && -s "${out_gvcf}.tbi" && -f "$source_record" && "$(cat "$source_record")" == "$source_info" ]]; then
+            echo "[Skip] Already processed: ${ID}"
+            exit 0
+        fi
+        rm -f "$source_record"
+
+        run_samtools merge -f -@ "${SLURM_CPUS_PER_TASK:-1}" -o "${merged_bam}" "${bams[@]}" || fail_merge_bam "samtools merge"
+        run_samtools quickcheck -v "${merged_bam}" || fail_merge_bam "samtools quickcheck"
+
+        #重複の処理と変異検出の設定は、fastq2gvcf のスクリプトと同じ
+        run_picard MarkDuplicates \
+            -I "${merged_bam}" -O "${mkdup_bam}" -M "${merged_bam_dir}/${ID}_mkdup_metrics.txt" \
+            --REMOVE_DUPLICATES true --OPTICAL_DUPLICATE_PIXEL_DISTANCE 2500 \
+            --CREATE_INDEX true --VALIDATION_STRINGENCY LENIENT || fail_merge_bam "MarkDuplicates"
+        run_samtools quickcheck -v "${mkdup_bam}" || fail_merge_bam "samtools quickcheck"
+        rm -f "${merged_bam}"
+
+        run_gatk HaplotypeCaller \
+            -I "${mkdup_bam}" -ERC GVCF -R "${REF_FILE}" -O "${out_gvcf}" \
+            --heterozygosity 0.001 --indel-heterozygosity 0.001 || fail_merge_bam "HaplotypeCaller"
+        [[ -s "$out_gvcf" && -s "${out_gvcf}.tbi" ]] || fail_merge_bam "gVCF or its index not found"
+
+        echo "$source_info" > "$source_record"
+        echo "Finished successfully: ${ID}"
+        ;;
+
+    ###################################
     # [genotype]ジョブスクリプトの作成と投入
     ###################################
     genotype)
@@ -348,7 +439,7 @@ case "$MODE" in
             fi
 
             #GenomicsDBImportの実行
-            run_gatk --java-options '-Xmx64g' GenomicsDBImport \
+            run_gatk GenomicsDBImport \
             --sample-name-map ${samplemap} \
             -L ${chr_num} \
             --genomicsdb-workspace-path ${output_genomicsdbimport}/${chr_num}
@@ -368,12 +459,19 @@ case "$MODE" in
 
         if [[ "$STEP" == "all" || "$STEP" == "genotypegvcfs" ]]; then
             echo "Running GenotypeGVCFs for ${chr_num}..."
+            #変異のないサイトも出力する場合のオプション
+            genotype_extra_args=()
+            if [[ "$INCLUDE_NON_VARIANT" == "true" ]]; then
+                genotype_extra_args+=(--include-non-variant-sites)
+            fi
+
             #GenotypeGVCFsの実行
-            run_gatk --java-options '-Xmx64g' GenotypeGVCFs \
+            run_gatk GenotypeGVCFs \
             -R ${REF_FILE} \
             -V gendb://${output_genomicsdbimport}/${chr_num} \
             -L ${chr_num} \
-            -O ${output_genotypegvcfs}/${chr_num}/${chr_num}.vcf.gz
+            -O ${output_genotypegvcfs}/${chr_num}/${chr_num}.vcf.gz \
+            "${genotype_extra_args[@]}"
 
             #エラーリストの作成
             if [ $? -ne 0 ]; then
@@ -440,12 +538,27 @@ case "$MODE" in
         if [[ "$STEP" == "all" || "$STEP" == "calculate_threshold" ]]; then
             echo "Calculating hardfiltering thresholds for GenotypeGVCFs output..."
 
+            #閾値の計算の失敗を記録して終了する関数
+            fail_threshold() {
+                echo "Threshold calculation failed: $1" >&2
+                echo "Threshold calculation failed: $1" >> "${error}/calculate_threshold"
+                exit 1
+            }
+
             sample_number=$(wc -l < "${samplelist_dir}/sample_list_gvcf2vcf.txt")
+            #最後に残すのはSNPだけなので、閾値もSNPだけで計算する（INDELと変異のないサイトは除く）
+            snp_vcf="${output_genotypegvcfs}/raw_${sample_number}_snps.vcf.gz"
+            run_gatk SelectVariants \
+            -V ${output_genotypegvcfs}/raw_${sample_number}.vcf.gz \
+            --select-type-to-include SNP \
+            -O "${snp_vcf}" || fail_threshold "SelectVariants"
+
             #ハードフィルタリング項目の値の抜き出し
             run_gatk VariantsToTable \
-            -V ${output_genotypegvcfs}/raw_${sample_number}.vcf.gz \
+            -V "${snp_vcf}" \
             -F CHROM -F POS -F QD -F SOR -F FS -F MQ -F MQRankSum -F ReadPosRankSum \
-            -O ${output_genotypegvcfs}/raw_${sample_number}_gatk_filtering_metrics.tsv
+            -O ${output_genotypegvcfs}/raw_${sample_number}_gatk_filtering_metrics.tsv || fail_threshold "VariantsToTable"
+            rm -f "${snp_vcf}" "${snp_vcf}.tbi"
 
             #仮想環境を有効にする
             source ${virtual_env_py}/bin/activate
@@ -466,7 +579,7 @@ case "$MODE" in
             #ハードフィルタリング項目の閾値を算出する（デフォルトは下位5%）
             python ${python_script}/threshold_annotations.py \
             -i ${output_genotypegvcfs}/raw_${sample_number}_gatk_filtering_metrics.tsv \
-            -o ${output_genotypegvcfs}/raw_${sample_number}_gatk_filtering_metrics_threshold.tsv
+            -o ${output_genotypegvcfs}/raw_${sample_number}_gatk_filtering_metrics_threshold.tsv || fail_threshold "threshold_annotations.py"
 
         fi
         ;;

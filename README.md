@@ -31,6 +31,10 @@ bash WGS/02_NIG_gvcf2vcf_WGS.sh -i <gvcfのディレクトリ> -o <出力ディ�
 ```
 * dpMIGも同じオプションで、`dpMIG/`のスクリプトを使う
 * `-i`は複数回指定できる
+* `--include-non-variant-sites`を付けると、変異のないサイトも`rawvcf/raw_<個体数>.vcf.gz`に出力する（πやdxyの計算用）。フィルタリング後のVCFはSNPだけになる
+* 同じ個体のgvcfが複数ある場合は、gvcfではなく`01`の最終BAM（`<01の出力ディレクトリ>/intermediate/bam/*_mkdup.bam`）を結合し、変異を検出し直す。BAMが見つからない場合は、ジョブを投入せずに終了する
+* フィルタリングの閾値は、SNPだけで計算する
+* Javaのメモリ上限は、ジョブに割り当てたメモリの8割に自動で設定される
 
 ### 一部の処理だけを実行する場合
 `-s`（`--step`）で処理を指定する
@@ -53,7 +57,7 @@ bash WGS/02_NIG_gvcf2vcf_WGS.sh -i <gvcfのディレクトリ> -o <出力ディ�
 | トリミング後fastq | マッピングの成功後 |
 | レーン別の`*_sorted.bam`（複数レーンの場合） | BAMの結合の成功後 |
 | 重複除去前の`*_sorted.bam` / `*_merged_sorted.bam` | MarkDuplicatesの成功後 |
-| 最終BAM（`*_mkdup.bam`） | 標準では残す。`--delete-final-bam`を指定するとgvcfの作成後に削除 |
+| 最終BAM（`*_mkdup.bam`） | 標準では残す。`--delete-final-bam`を指定するとgvcfの作成後に削除（同じ個体を後で追加シーケンスする場合は残す） |
 
 * 入力ディレクトリの元fastqは削除しない
 * 途中の処理が失敗した個体は、その処理の入力を残して終了する（出力ディレクトリの`error/`に記録）
