@@ -49,19 +49,20 @@ bash WGS/02_NIG_gvcf2vcf_WGS.sh -i <gvcfのディレクトリ> -o <出力ディ�
 失敗した個体や染色体は`<出力ディレクトリ>/error`に、詳細は`<出力ディレクトリ>/log`に記録される
 
 ## 中間ファイルの削除（WGS/01_NIG_fastq2gvcf_WGS.sh）
-`--step all`（標準）で実行した場合、各処理の成功を確認した後に、不要になった中間ファイルを個体ごとに削除する
+標準では、中間ファイルを削除しない。次のオプションを指定した場合だけ、各処理の成功を確認した後に、個体ごとに削除する
 
-| 削除するファイル | 削除のタイミング |
-| --- | --- |
-| unpaired fastq | fastpの成功後 |
-| トリミング後fastq | マッピングの成功後 |
-| レーン別の`*_sorted.bam`（複数レーンの場合） | BAMの結合の成功後 |
-| 重複除去前の`*_sorted.bam` / `*_merged_sorted.bam` | MarkDuplicatesの成功後 |
-| 最終BAM（`*_mkdup.bam`） | 標準では残す。`--delete-final-bam`を指定するとgvcfの作成後に削除（同じ個体を後で追加シーケンスする場合は残す） |
+| オプション | 削除するファイル | 削除のタイミング |
+| --- | --- | --- |
+| `--delete-intermediate` | unpaired fastq | fastpの成功後 |
+| `--delete-intermediate` | トリミング後fastq | マッピングの成功後 |
+| `--delete-intermediate` | レーン別の`*_sorted.bam`（複数レーンの場合） | BAMの結合の成功後 |
+| `--delete-intermediate` | 重複除去前の`*_sorted.bam` / `*_merged_sorted.bam` | MarkDuplicatesの成功後 |
+| `--delete-final-bam` | 最終BAM（`*_mkdup.bam`） | gvcfの作成後（同じ個体を後で追加シーケンスする場合は指定しない） |
 
+* 2つのオプションは、片方だけでも両方でも指定できる
 * 入力ディレクトリの元fastqは削除しない
 * 途中の処理が失敗した個体は、その処理の入力を残して終了する（出力ディレクトリの`error/`に記録）
-* `--step`で処理を個別に指定した場合は、中間ファイルを削除しない
+* `--step`で処理を個別に指定した場合は、オプションを付けても削除しない
 
 ## スクリプトの解説
 後日追記予定
