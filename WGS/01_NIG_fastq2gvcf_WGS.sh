@@ -93,9 +93,9 @@ check_bam() {
     [[ -s "$1" ]] && run_samtools quickcheck -v "$1"
 }
 
-# 不要になった中間ファイルを削除する（STEP が all の場合のみ）
+# 指定されたファイルを削除する（STEP が all の場合のみ）
 # 必ず、そのファイルを入力とする処理の成功を確認した後に呼び出す
-remove_intermediate() {
+remove_files() {
     [[ "$STEP" == "all" ]] || return 0
     local f
     for f in "$@"; do
@@ -104,6 +104,12 @@ remove_intermediate() {
         fi
     done
     return 0
+}
+
+# 不要になった中間ファイルを削除する（--delete-intermediate を指定した場合のみ）
+remove_intermediate() {
+    [[ "$DELETE_INTERMEDIATE" == "true" ]] || return 0
+    remove_files "$@"
 }
 
 # 処理の失敗を記録し、その個体の処理を終了する（失敗した処理の入力ファイルは残る）
@@ -124,7 +130,8 @@ OUT_DIR=""
 STEP="all"
 ADAPTER_FILE=""   # デフォルト値をセットする場合はここに記述
 REF_FILE=""       # デフォルト値をセットする場合はここに記述
-DELETE_FINAL_BAM="false"   # true の場合、gvcf の作成後に最終BAM (*_mkdup.bam) も削除する
+DELETE_INTERMEDIATE="false"   # true の場合、不要になった中間ファイルを順次削除する
+DELETE_FINAL_BAM="false"      # true の場合、gvcf の作成後に最終BAM (*_mkdup.bam) を削除する
 
 #モードのリスト（変数名を VALID_STEPS に統一）
 VALID_STEPS="all fastqc_raw fastp fastqc_trim bwa qualimap picard gatk multiqc"
@@ -140,7 +147,8 @@ usage() {
   echo "  -r, --reference <fasta>   Reference fasta file"
   echo "  -s, --step <step>         Step to execute. Default is 'all'."
   echo "                            Valid steps: ${VALID_STEPS}"
-  echo "      --delete-final-bam    Also delete the final BAM (*_mkdup.bam) after GVCF creation (step 'all' only)."
+  echo "      --delete-intermediate Delete intermediate files (trimmed FASTQ, pre-markdup BAM) once they are no longer needed (step 'all' only)."
+  echo "      --delete-final-bam    Delete the final BAM (*_mkdup.bam) after GVCF creation (step 'all' only)."
   #echo "  -m, --mode <mode>         Internal use for SLURM job submission."
   echo "  -h, --help                Show this help message"
   exit 1
@@ -165,6 +173,7 @@ while [[ $# -gt 0 ]]; do
         -r|--reference) require_arg "$1" "$2"; REF_FILE="$2"; shift 2 ;;
         -m|--mode)      require_arg "$1" "$2"; MODE="$2"; shift 2 ;;
         -s|--step)      require_arg "$1" "$2"; STEP="$2"; shift 2 ;;
+        --delete-intermediate) DELETE_INTERMEDIATE="true"; shift ;;
         --delete-final-bam) DELETE_FINAL_BAM="true"; shift ;;
         -h|--help)      usage ;;
         *) echo "Error: Invalid option '$1'." >&2; usage ;;
@@ -233,6 +242,11 @@ case "$MODE" in
     ###################################
     setup)
         echo "=== [Setup] Starting Pipeline for ${IN_DIR_NAME} (Step: ${STEP}) ==="
+
+        # 削除のオプションは STEP が all の場合だけ有効
+        if [[ "$STEP" != "all" && ( "$DELETE_INTERMEDIATE" == "true" || "$DELETE_FINAL_BAM" == "true" ) ]]; then
+            echo "Warning: --delete-intermediate and --delete-final-bam are ignored unless the step is 'all'." >&2
+        fi
 
         # 入力ディレクトリの存在チェック
         if [[ ! -d "$IN_DIR" ]]; then
@@ -320,6 +334,9 @@ case "$MODE" in
         fi
         if [[ -n "$REF_FILE" ]]; then
             sbatch_extra_args+=(--reference "$REF_FILE")
+        fi
+        if [[ "$DELETE_INTERMEDIATE" == "true" ]]; then
+            sbatch_extra_args+=(--delete-intermediate)
         fi
         if [[ "$DELETE_FINAL_BAM" == "true" ]]; then
             sbatch_extra_args+=(--delete-final-bam)
@@ -572,7 +589,7 @@ case "$MODE" in
 
                 # 最終 BAM の削除（--delete-final-bam を指定し、マッピングの QC も成功した場合のみ）
                 if [[ "$DELETE_FINAL_BAM" == "true" && "$map_qc_ok" == "true" ]]; then
-                    remove_intermediate "${gatk_input}" "${gatk_input%.bam}.bai"
+                    remove_files "${gatk_input}" "${gatk_input%.bam}.bai"
                 fi
             fi
         fi
